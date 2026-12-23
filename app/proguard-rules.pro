@@ -1,0 +1,4 @@
+-dontwarn android.app.**
+-dontwarn android.view.**
+-dontwarn android.content.pm.**
+-dontwarn android.graphics.**

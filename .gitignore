@@ -1,0 +1,13 @@
+/.DS_Store
+/build/
+/app/build/
+/.gradle/
+/local.properties
+/base/
+/.idea/
+*.iml
+*.class
+*.jks
+*.keystore
+*.idsig
+*.apk

@@ -1,0 +1,716 @@
+package com.android.launcher2d
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.app.WallpaperManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import android.view.View
+import android.view.Window
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
+import android.widget.ImageView
+import android.widget.Toast
+import java.lang.ref.WeakReference
+import java.util.Collections
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+/** Coordinates desktop grid layout, drag & drop, folder management, wallpaper sync, and app menus. */
+internal class DesktopManager(
+    private val activity: Activity,
+    private val fallbackWallpaper: ImageView?,
+    private val scrollView: DesktopGridView.DesktopScrollView,
+    private val grid: DesktopGridView
+) {
+    private val store = LayoutStore(activity)
+    private val touchController: DesktopTouchController
+    private var liveItems = mutableListOf<DesktopItem>()
+    private var currentSpanCount = 3
+    private var scrolledToBottomInitially = false
+    private var sysInsetLeft = 0
+    private var sysInsetTop = 0
+    private var sysInsetRight = 0
+    private var sysInsetBottom = 0
+    private var insetsApplied = false
+
+    init {
+        activeRef = WeakReference(this)
+
+        applyHybridWallpaper()
+        configureTransparentSystemBars(activity.window)
+        setupGrid()
+
+        touchController = DesktopTouchController(activity, scrollView, grid, this)
+        scrollView.setTouchInterceptor(touchController)
+        grid.setItemClickListener { item ->
+            when (item) {
+                is DesktopItem.FolderItem -> FolderDialogHelper.open(activity, item)
+                is DesktopItem.AppItem -> launchApp(activity, item)
+                else -> {}
+            }
+        }
+        setupSystemBarsListener()
+        applySystemBarsAlways()
+    }
+
+    fun onResume() {
+        applyHybridWallpaper()
+        applySystemBarsAlways()
+    }
+
+    fun onWindowFocusChanged(hasFocus: Boolean) {
+        if (hasFocus) {
+            applySystemBarsAlways()
+        }
+    }
+
+    fun onDestroy() {
+        if (activeRef.get() === this) {
+            activeRef.clear()
+        }
+    }
+
+    fun onConfigurationChanged() {
+        val density = activity.resources.displayMetrics.density
+        val w = if (scrollView.width > 0) {
+            scrollView.width
+        } else {
+            activity.resources.displayMetrics.widthPixels - (16f * density).roundToInt()
+        }
+        updateSpanCount(w, density)
+        if (liveItems.isNotEmpty()) {
+            syncGridLayout(true)
+        }
+    }
+
+    fun onAppsLoaded(installedApps: List<DesktopItem.AppItem>) {
+        applyHybridWallpaper()
+        liveItems = store.reconcile(activity, installedApps)
+        syncGridLayout(false)
+        grid.setItems(liveItems)
+        if (!scrolledToBottomInitially && !store.isUserCustomized) {
+            scrolledToBottomInitially = true
+            scrollView.post { scrollView.fullScroll(View.FOCUS_DOWN) }
+        }
+    }
+
+    fun showAppMenu(item: DesktopItem.AppItem) {
+        showAppMenuDialog(activity, item)
+    }
+
+    private fun setupSystemBarsListener() {
+        val decor = activity.window?.decorView ?: return
+        decor.setOnApplyWindowInsetsListener { v, insets ->
+            captureSystemInsets(insets)
+            val padChanged = updateGridPaddingForBars()
+            val density = activity.resources.displayMetrics.density
+            val wPx = if (scrollView.width > 0) {
+                scrollView.width
+            } else {
+                activity.resources.displayMetrics.widthPixels - (16f * density).roundToInt()
+            }
+            updateSpanCount(wPx, density)
+            if (padChanged && liveItems.isNotEmpty()) {
+                syncGridLayout(true)
+            }
+            v.onApplyWindowInsets(insets)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun captureSystemInsets(insets: WindowInsets?) {
+        if (insets == null) return
+        insetsApplied = true
+        if (Build.VERSION.SDK_INT >= 30) {
+            val sys = insets.getInsetsIgnoringVisibility(
+                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+            )
+            sysInsetLeft = sys.left
+            sysInsetTop = sys.top
+            sysInsetRight = sys.right
+            sysInsetBottom = sys.bottom
+            return
+        }
+        var left = insets.systemWindowInsetLeft
+        var top = insets.systemWindowInsetTop
+        var right = insets.systemWindowInsetRight
+        var bot = insets.systemWindowInsetBottom
+        if (Build.VERSION.SDK_INT >= 28) {
+            insets.displayCutout?.let { dc ->
+                left = max(left, dc.safeInsetLeft)
+                top = max(top, dc.safeInsetTop)
+                right = max(right, dc.safeInsetRight)
+                bot = max(bot, dc.safeInsetBottom)
+            }
+        }
+        sysInsetLeft = left
+        sysInsetTop = top
+        sysInsetRight = right
+        sysInsetBottom = bot
+    }
+
+    private fun applySystemBarsAlways() {
+        val w = activity.window
+        configureTransparentSystemBars(w)
+        updateGridPaddingForBars()
+        showSystemBarsNow()
+        w?.decorView?.requestApplyInsets()
+    }
+
+    private fun updateGridPaddingForBars(): Boolean {
+        val density = activity.resources.displayMetrics.density
+        val hPad = (8f * density).roundToInt()
+        val leftPad = hPad + sysInsetLeft
+        val rightPad = hPad + sysInsetRight
+        val topInset = if (insetsApplied) sysInsetTop else (24f * density).roundToInt()
+        val botInset = if (insetsApplied) sysInsetBottom else (48f * density).roundToInt()
+        val topPad = hPad + topInset
+        val botPad = hPad + botInset
+
+        touchController.setInsets(topInset, botInset)
+        if (grid.paddingLeft != leftPad ||
+            grid.paddingTop != topPad ||
+            grid.paddingRight != rightPad ||
+            grid.paddingBottom != botPad
+        ) {
+            grid.setPadding(leftPad, topPad, rightPad, botPad)
+            return true
+        }
+        return false
+    }
+
+    @Suppress("DEPRECATION")
+    private fun showSystemBarsNow() {
+        val w = activity.window ?: return
+        configureTransparentSystemBars(w)
+        if (Build.VERSION.SDK_INT >= 30) {
+            w.setDecorFitsSystemWindows(false)
+            w.insetsController?.let { ctrl ->
+                ctrl.setSystemBarsAppearance(
+                    0,
+                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                        WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                )
+                ctrl.show(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+            }
+        } else {
+            w.decorView.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                )
+        }
+    }
+
+    private fun placeInNearestEmptySlot(item: DesktopItem, preferredIdx: Int) {
+        val n = liveItems.size
+        if (preferredIdx in 0 until n && liveItems[preferredIdx] is DesktopItem.EmptySlotItem) {
+            liveItems[preferredIdx] = item
+            return
+        }
+        for (d in 1 until n) {
+            val right = preferredIdx + d
+            if (right in 0 until n && liveItems[right] is DesktopItem.EmptySlotItem) {
+                liveItems[right] = item
+                return
+            }
+            val left = preferredIdx - d
+            if (left in 0 until n && liveItems[left] is DesktopItem.EmptySlotItem) {
+                liveItems[left] = item
+                return
+            }
+        }
+        liveItems.add(item)
+    }
+
+    fun hideAppFromDesktop(app: DesktopItem.AppItem?) {
+        if (app == null) return
+        val idx = liveItems.indexOf(app)
+        if (idx >= 0) {
+            liveItems[idx] = DesktopItem.EmptySlotItem()
+        }
+        store.isUserCustomized = true
+        store.hideApp(app)
+        syncGridLayout(false)
+        store.saveFromLiveList(liveItems)
+        grid.setItems(liveItems)
+    }
+
+    private fun restoreHiddenApps(keys: List<String>) {
+        val restored = store.unhideApps(keys)
+        if (restored.isEmpty()) return
+        for (app in restored) {
+            store.markDetached(app)
+            if (app !in liveItems) {
+                placeInPreferredDesktopSlot(app)
+            }
+        }
+        syncGridLayout(false)
+        store.saveFromLiveList(liveItems)
+        grid.setItems(liveItems)
+    }
+
+    private fun placeInPreferredDesktopSlot(item: DesktopItem) {
+        if (!store.isUserCustomized) {
+            liveItems.add(item)
+            return
+        }
+        val firstNonEmpty = liveItems.indexOfFirst { it !is DesktopItem.EmptySlotItem }
+        val start = max(0, firstNonEmpty)
+        for (i in start until liveItems.size) {
+            if (liveItems[i] is DesktopItem.EmptySlotItem) {
+                liveItems[i] = item
+                return
+            }
+        }
+        for (i in 0 until start) {
+            if (liveItems[i] is DesktopItem.EmptySlotItem) {
+                liveItems[i] = item
+                return
+            }
+        }
+        liveItems.add(item)
+    }
+
+    fun getLiveItems(): List<DesktopItem> = liveItems
+
+    fun swapSlots(fromPos: Int, toPos: Int) {
+        if (fromPos !in 0 until liveItems.size || toPos !in 0 until liveItems.size) return
+        if (fromPos == toPos) return
+        store.isUserCustomized = true
+        Collections.swap(liveItems, fromPos, toPos)
+        syncGridLayout(false)
+        store.saveFromLiveList(liveItems)
+        grid.setItems(liveItems)
+    }
+
+    fun mergeIntoFolder(dragged: DesktopItem.AppItem, target: DesktopItem) {
+        val dragIdx = liveItems.indexOf(dragged)
+        val targetIdx = liveItems.indexOf(target)
+        if (dragIdx < 0 || targetIdx < 0 || dragIdx == targetIdx) return
+
+        store.isUserCustomized = true
+        store.unmarkDetached(dragged)
+        if (target is DesktopItem.FolderItem) {
+            if (dragged !in target.items) {
+                target.items.add(dragged)
+            }
+            target.refreshIcon(activity)
+            liveItems[dragIdx] = DesktopItem.EmptySlotItem()
+        } else if (target is DesktopItem.AppItem) {
+            store.unmarkDetached(target)
+            val folder = store.createUserFolder(activity, "Folder", listOf(target, dragged), null)
+            liveItems[targetIdx] = folder
+            liveItems[dragIdx] = DesktopItem.EmptySlotItem()
+        }
+
+        syncGridLayout(false)
+        store.saveFromLiveList(liveItems)
+        grid.setItems(liveItems)
+    }
+
+    private fun syncGridLayout(notifyView: Boolean) {
+        if (!store.isUserCustomized) {
+            arrangeDefaultBottomCenter(notifyView)
+        } else {
+            padGridToCapacity(notifyView)
+        }
+    }
+
+    private fun computeVisibleRows(): Int {
+        val svH = if (scrollView.height > 0) {
+            scrollView.height
+        } else {
+            activity.resources.displayMetrics.heightPixels
+        }
+        val availH = max(1, svH - grid.paddingTop - grid.paddingBottom)
+        val rowH = grid.getMeasuredRowHeight()
+        return max(3, availH / max(1, rowH))
+    }
+
+    private fun arrangeDefaultBottomCenter(notifyView: Boolean) {
+        val span = max(3, currentSpanCount)
+        val visibleRows = computeVisibleRows()
+
+        val realItems = liveItems.filter { it !is DesktopItem.EmptySlotItem }
+        val n = realItems.size
+        val neededRows = if (n == 0) 0 else (n + span - 1) / span
+        val totalRows = max(visibleRows, neededRows)
+        val totalSize = totalRows * span
+
+        val arranged = MutableList<DesktopItem>(totalSize) { DesktopItem.EmptySlotItem() }
+        if (n > 0) {
+            val startRow = max(0, totalRows - neededRows)
+            var topPartialCount = n % span
+            if (topPartialCount == 0) topPartialCount = span
+
+            var cursor = 0
+            var r = startRow
+            while (r < startRow + neededRows && cursor < n) {
+                val countInRow = if (r == startRow) topPartialCount else minOf(span, n - cursor)
+                val startCol = max(0, (span - countInRow) / 2)
+                val base = r * span + startCol
+                var c = 0
+                while (c < countInRow && cursor < n) {
+                    arranged[base + c] = realItems[cursor++]
+                    c++
+                }
+                r++
+            }
+        }
+
+        if (sameSlotArrangement(liveItems, arranged)) return
+        liveItems = arranged
+        store.saveFromLiveList(liveItems)
+        if (notifyView) {
+            grid.post { grid.setItems(liveItems) }
+        }
+    }
+
+    private fun padGridToCapacity(notifyView: Boolean) {
+        val span = max(3, currentSpanCount)
+        val visibleRows = computeVisibleRows()
+        val lastOccupied = liveItems.indexOfLast { it !is DesktopItem.EmptySlotItem }
+        val minRowsForItems = if (lastOccupied < 0) 1 else (lastOccupied / span) + 1
+        val targetRows = max(visibleRows, minRowsForItems)
+        val targetSize = targetRows * span
+
+        var changed = false
+        while (liveItems.size < targetSize) {
+            liveItems.add(DesktopItem.EmptySlotItem())
+            changed = true
+        }
+        while (liveItems.size > targetSize && liveItems.last() is DesktopItem.EmptySlotItem) {
+            liveItems.removeAt(liveItems.lastIndex)
+            changed = true
+        }
+
+        if (changed && notifyView) {
+            grid.post { grid.setItems(liveItems) }
+        }
+    }
+
+    private fun applyHybridWallpaper() {
+        val useSystemWallpaper = hasSystemWallpaper()
+        val w = activity.window
+        if (useSystemWallpaper) {
+            w?.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
+            w?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            fallbackWallpaper?.visibility = View.GONE
+        } else {
+            w?.clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
+            w?.setBackgroundDrawable(ColorDrawable(Color.BLACK))
+            fallbackWallpaper?.visibility = View.VISIBLE
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun hasSystemWallpaper(): Boolean {
+        return try {
+            val wm = WallpaperManager.getInstance(activity) ?: return false
+            if (!wm.isWallpaperSupported) return false
+            if (wm.wallpaperInfo != null) return true
+            if (wm.getWallpaperId(WallpaperManager.FLAG_SYSTEM) > 0) {
+                try {
+                    val fast = wm.peekFastDrawable()
+                    if (fast != null && isDrawableBlankBlack(fast)) return false
+                } catch (_: Throwable) {
+                }
+                return true
+            }
+            val builtIn = wm.getBuiltInDrawable()
+            builtIn != null && !isDrawableBlankBlack(builtIn)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun isDrawableBlankBlack(d: Drawable): Boolean {
+        var bmp: Bitmap? = null
+        return try {
+            bmp = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+            val c = Canvas(bmp)
+            d.setBounds(0, 0, 16, 16)
+            d.draw(c)
+            for (y in 0 until 16 step 2) {
+                for (x in 0 until 16 step 2) {
+                    val px = bmp.getPixel(x, y)
+                    if (Color.alpha(px) > 16 &&
+                        (Color.red(px) > 12 || Color.green(px) > 12 || Color.blue(px) > 12)
+                    ) {
+                        return false
+                    }
+                }
+            }
+            true
+        } catch (_: Throwable) {
+            true
+        } finally {
+            if (bmp != null && !bmp.isRecycled) {
+                bmp.recycle()
+            }
+        }
+    }
+
+    private fun setupGrid() {
+        val density = activity.resources.displayMetrics.density
+        scrollView.addOnLayoutChangeListener { _, l, _, r, _, _, _, _, _ ->
+            updateSpanCount(r - l, density)
+            if (liveItems.isNotEmpty()) {
+                syncGridLayout(true)
+            }
+        }
+        grid.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            if (liveItems.isNotEmpty()) {
+                syncGridLayout(true)
+            }
+        }
+
+        val initialW = activity.resources.displayMetrics.widthPixels - (16f * density).roundToInt()
+        updateSpanCount(initialW, density)
+    }
+
+    private fun updateSpanCount(widthPx: Int, density: Float) {
+        if (widthPx <= 0 || density <= 0f) return
+        val usablePx = max(1, widthPx - (sysInsetLeft + sysInsetRight))
+        val widthDp = usablePx / density
+        val span = max(3, minOf(10, (widthDp / 108f).roundToInt()))
+        currentSpanCount = span
+        grid.setSpanCount(span)
+    }
+
+    companion object {
+        private var activeRef: WeakReference<DesktopManager> = WeakReference(null)
+
+        fun launchApp(ctx: Context?, item: DesktopItem.AppItem?) {
+            if (ctx == null || item == null || item.packageName.isEmpty()) return
+            try {
+                val intent = ctx.packageManager.getLaunchIntentForPackage(item.packageName) ?: return
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                ctx.startActivity(intent)
+            } catch (_: Throwable) {
+            }
+        }
+
+        fun showAppMenuDialog(ctx: Context?, item: DesktopItem.AppItem?) {
+            if (ctx == null || item == null || item.packageName.isEmpty()) return
+            val labels = mutableListOf("App Info", "Hide from Home")
+            val actions = mutableListOf(0, 1)
+            if (!item.isSystemApp) {
+                labels.add("Uninstall")
+                actions.add(2)
+            }
+
+            AlertDialog.Builder(ctx, android.R.style.Theme_Material_Light_Dialog_Alert)
+                .setTitle(item.label.ifEmpty { "App" })
+                .setItems(labels.toTypedArray()) { _, which ->
+                    when (actions[which]) {
+                        0 -> openAppInfo(ctx, item.packageName)
+                        1 -> activeRef.get()?.hideAppFromDesktop(item)
+                        2 -> uninstallApp(ctx, item.packageName)
+                    }
+                }
+                .show()
+        }
+
+        private fun openAppInfo(ctx: Context, packageName: String) {
+            try {
+                val i = Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:$packageName")
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                ctx.startActivity(i)
+            } catch (_: Throwable) {
+            }
+        }
+
+        private fun uninstallApp(ctx: Context, packageName: String) {
+            try {
+                val i = Intent(Intent.ACTION_DELETE, Uri.parse("package:$packageName"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                ctx.startActivity(i)
+            } catch (_: Throwable) {
+            }
+        }
+
+        /** Shows Wallpaper, Live Wallpaper, and Restore Apps menu when long-pressing empty home space. */
+        fun showWallpaperMenu(activity: Activity?) {
+            if (activity == null || activity.isFinishing) return
+            val choices = arrayOf("Wallpaper", "Live Wallpaper", "Restore Apps")
+            AlertDialog.Builder(activity, android.R.style.Theme_Material_Light_Dialog_Alert)
+                .setTitle("Settings")
+                .setItems(choices) { _, which ->
+                    when (which) {
+                        0 -> launchWallpaperPicker(activity)
+                        1 -> launchLiveWallpaperPicker(activity)
+                        else -> showRestoreAppsDialog(activity)
+                    }
+                }
+                .show()
+        }
+
+        @Suppress("DEPRECATION")
+        fun configureTransparentSystemBars(w: Window?) {
+            if (w == null) return
+            w.clearFlags(
+                WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS or
+                    WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION
+            )
+            w.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+            w.statusBarColor = Color.TRANSPARENT
+            w.navigationBarColor = Color.TRANSPARENT
+            if (Build.VERSION.SDK_INT >= 29) {
+                w.isStatusBarContrastEnforced = false
+                w.isNavigationBarContrastEnforced = false
+            }
+            if (Build.VERSION.SDK_INT >= 28) {
+                val lp = w.attributes
+                val desiredCutout = if (Build.VERSION.SDK_INT >= 30) {
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                } else {
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+                if (lp.layoutInDisplayCutoutMode != desiredCutout) {
+                    lp.layoutInDisplayCutoutMode = desiredCutout
+                    w.attributes = lp
+                }
+            }
+        }
+
+        private fun showRestoreAppsDialog(activity: Activity) {
+            val mgr = activeRef.get()
+            val hidden = mgr?.store?.getHiddenAppsSnapshot() ?: emptyList()
+            if (hidden.isEmpty()) {
+                AlertDialog.Builder(activity, android.R.style.Theme_Material_Light_Dialog_Alert)
+                    .setTitle("Restore Apps")
+                    .setMessage("No hidden apps to restore.")
+                    .setPositiveButton("OK", null)
+                    .show()
+                return
+            }
+
+            val labels = Array(hidden.size) { i -> hidden[i].label.ifEmpty { "App" } }
+            val keys = Array(hidden.size) { i -> LayoutStore.keyOf(hidden[i]) }
+            val checked = BooleanArray(hidden.size)
+
+            AlertDialog.Builder(activity, android.R.style.Theme_Material_Light_Dialog_Alert)
+                .setTitle("Restore Apps")
+                .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
+                    checked[which] = isChecked
+                }
+                .setPositiveButton("Restore") { _, _ ->
+                    val selected = keys.filterIndexed { i, _ -> checked[i] }
+                    if (selected.isEmpty()) {
+                        Toast.makeText(activity, "Select apps to restore", Toast.LENGTH_SHORT).show()
+                        return@setPositiveButton
+                    }
+                    mgr?.restoreHiddenApps(selected)
+                }
+                .setNeutralButton("Restore All") { _, _ ->
+                    mgr?.restoreHiddenApps(keys.toList())
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+
+        private fun launchWallpaperPicker(activity: Activity) {
+            try {
+                val pick = Intent(Intent.ACTION_SET_WALLPAPER)
+                activity.startActivity(Intent.createChooser(pick, "Wallpaper"))
+            } catch (_: Throwable) {
+                Toast.makeText(activity, "Wallpaper picker not available", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        private fun launchLiveWallpaperPicker(activity: Activity) {
+            try {
+                val live = Intent(WallpaperManager.ACTION_LIVE_WALLPAPER_CHOOSER)
+                if (activity.packageManager.resolveActivity(live, 0) != null) {
+                    activity.startActivity(live)
+                    return
+                }
+                val fallback = Intent(Intent.ACTION_SET_WALLPAPER)
+                if (activity.packageManager.resolveActivity(fallback, 0) != null) {
+                    Toast.makeText(
+                        activity,
+                        "No dedicated live wallpaper picker; opening Wallpaper",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    activity.startActivity(Intent.createChooser(fallback, "Live Wallpaper"))
+                    return
+                }
+            } catch (_: Throwable) {
+            }
+            Toast.makeText(activity, "Live wallpaper picker not available", Toast.LENGTH_SHORT).show()
+        }
+
+        fun persistAndRefreshDesktop() {
+            val mgr = activeRef.get() ?: return
+            mgr.store.isUserCustomized = true
+            mgr.store.saveFromLiveList(mgr.liveItems)
+            mgr.grid.setItems(mgr.liveItems)
+        }
+
+        fun removeAppFromFolderToDesktop(
+            folder: DesktopItem.FolderItem?,
+            app: DesktopItem.AppItem?
+        ) {
+            val mgr = activeRef.get()
+            if (mgr == null || folder == null || app == null) return
+            if (!folder.items.remove(app)) return
+            mgr.store.markDetached(app)
+
+            val folderIdx = mgr.liveItems.indexOf(folder)
+            if (folder.items.isEmpty()) {
+                mgr.store.removeFolderMeta(folder)
+                if (folderIdx >= 0) {
+                    mgr.liveItems[folderIdx] = app
+                } else {
+                    mgr.placeInNearestEmptySlot(app, 0)
+                }
+            } else if (folder.items.size == 1) {
+                val last = folder.items[0]
+                mgr.store.removeFolderMeta(folder)
+                if (folderIdx >= 0) {
+                    mgr.liveItems[folderIdx] = last
+                    mgr.placeInNearestEmptySlot(app, folderIdx + 1)
+                } else {
+                    mgr.placeInNearestEmptySlot(last, 0)
+                    mgr.placeInNearestEmptySlot(app, 0)
+                }
+            } else {
+                folder.refreshIcon(mgr.activity)
+                val hint = if (folderIdx >= 0) folderIdx + 1 else 0
+                mgr.placeInNearestEmptySlot(app, hint)
+            }
+
+            mgr.store.isUserCustomized = true
+            mgr.syncGridLayout(false)
+            mgr.store.saveFromLiveList(mgr.liveItems)
+            mgr.grid.setItems(mgr.liveItems)
+        }
+
+        private fun sameSlotArrangement(a: List<DesktopItem>, b: List<DesktopItem>): Boolean {
+            if (a.size != b.size) return false
+            for (i in a.indices) {
+                val x = a[i]
+                val y = b[i]
+                val xe = x is DesktopItem.EmptySlotItem
+                val ye = y is DesktopItem.EmptySlotItem
+                if (xe != ye) return false
+                if (!xe && x !== y) return false
+            }
+            return true
+        }
+    }
+}
