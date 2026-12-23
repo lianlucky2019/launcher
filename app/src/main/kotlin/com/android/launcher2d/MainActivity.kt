@@ -30,6 +30,7 @@ class MainActivity : Activity() {
 
     private val packageReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            AppCategorizer.invalidateCache()
             reloadInstalledApps()
         }
     }

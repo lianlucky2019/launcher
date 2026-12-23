@@ -87,8 +87,8 @@ android {
         applicationId = "com.android.launcher2d"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 3
+        versionName = "1.0.2"
     }
 
     signingConfigs {

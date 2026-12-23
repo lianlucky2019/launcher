@@ -1,5 +1,8 @@
 package com.android.launcher2d
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.Context
 import android.graphics.Bitmap
@@ -10,18 +13,21 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
+import android.view.Choreographer
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.widget.FrameLayout
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-/** Stock-Android style 2D free-grid drag placement, swap, folder merge, Remove hide, and long-press handler. */
+/** Stock-Android style 2D free-grid drag placement, swap, folder merge transitions, Remove hide, and long-press handler. */
 internal class DesktopTouchController(
     private val activity: Activity,
     private val scrollView: DesktopGridView.DesktopScrollView,
@@ -33,10 +39,12 @@ internal class DesktopTouchController(
     private val touchSlop: Float = ViewConfiguration.get(activity).scaledTouchSlop.toFloat()
     private val longPressMs: Long = ViewConfiguration.getLongPressTimeout().toLong()
     private val handler = Handler(Looper.getMainLooper())
+    private val choreographer = Choreographer.getInstance()
     private val overlay: DragOverlayView = attachOverlay(activity)
     private val svLoc = IntArray(2)
     private val gridLoc = IntArray(2)
     private val overLoc = IntArray(2)
+    private val tmpLoc = IntArray(2)
 
     private var pressing = false
     private var pressingEmpty = false
@@ -45,6 +53,9 @@ internal class DesktopTouchController(
     private var pressedChild: View? = null
     private var draggedItem: DesktopItem? = null
     private var dragPos = -1
+    private var originOverX = 0f
+    private var originOverY = 0f
+
     private var downX = 0f
     private var downY = 0f
     private var curSvX = 0f
@@ -53,11 +64,16 @@ internal class DesktopTouchController(
     private var dragOffsetY = 0f
 
     private var mergeTargetItem: DesktopItem? = null
+    private var hoveredMergeItem: DesktopItem? = null
     private var dropSlotPos = -1
+    private var dropDestBoundsOver: RectF? = null
     private var removeZoneHover = false
     private var autoScrollDir = 0
+    private var autoScrollStrength = 0f
+    private var lastFrameNanos = 0L
     private var topInsetPx = 0
     private var botInsetPx = 0
+    private var activeDropAnimator: ValueAnimator? = null
 
     private val longPressRunnable = Runnable { beginDragSession() }
 
@@ -68,13 +84,28 @@ internal class DesktopTouchController(
         DesktopManager.showWallpaperMenu(activity)
     }
 
-    private val autoScrollRunnable = object : Runnable {
-        override fun run() {
-            if (!dragging || autoScrollDir == 0) return
-            val step = (8f * density * autoScrollDir).roundToInt()
-            scrollView.scrollBy(0, step)
-            evaluateHoverTarget()
-            handler.postDelayed(this, 16L)
+    private val autoScrollFrameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!dragging || autoScrollDir == 0) {
+                lastFrameNanos = 0L
+                return
+            }
+            val dtSec = if (lastFrameNanos == 0L) {
+                0.016f
+            } else {
+                ((frameTimeNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0.004f, 0.05f)
+            }
+            lastFrameNanos = frameTimeNanos
+            val pxPerSec = 380f * density * autoScrollStrength.coerceIn(0.25f, 1f)
+            val step = (pxPerSec * dtSec * autoScrollDir).roundToInt()
+            if (step != 0) {
+                val prevY = scrollView.scrollY
+                scrollView.scrollBy(0, step)
+                if (scrollView.scrollY != prevY) {
+                    evaluateHoverTarget()
+                }
+            }
+            choreographer.postFrameCallback(this)
         }
     }
 
@@ -107,6 +138,7 @@ internal class DesktopTouchController(
     override fun onInterceptTouchEvent(sv: DesktopGridView.DesktopScrollView, ev: MotionEvent): Boolean {
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                activeDropAnimator?.end()
                 resetSessionState()
                 downX = ev.x
                 downY = ev.y
@@ -150,18 +182,12 @@ internal class DesktopTouchController(
                 if ((pressing || pressingEmpty) &&
                     hypot((ev.x - downX).toDouble(), (ev.y - downY).toDouble()) > touchSlop
                 ) {
-                    pressing = false
-                    pressingEmpty = false
-                    handler.removeCallbacks(longPressRunnable)
-                    handler.removeCallbacks(emptyLongPressRunnable)
+                    cancelPendingPress()
                 }
                 return false
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                pressing = false
-                pressingEmpty = false
-                handler.removeCallbacks(longPressRunnable)
-                handler.removeCallbacks(emptyLongPressRunnable)
+                cancelPendingPress()
                 if (dragging) {
                     onTouchEvent(sv, ev)
                     return true
@@ -178,16 +204,10 @@ internal class DesktopTouchController(
                 if ((pressing || pressingEmpty) &&
                     hypot((ev.x - downX).toDouble(), (ev.y - downY).toDouble()) > touchSlop
                 ) {
-                    pressing = false
-                    pressingEmpty = false
-                    handler.removeCallbacks(longPressRunnable)
-                    handler.removeCallbacks(emptyLongPressRunnable)
+                    cancelPendingPress()
                 }
             } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                pressing = false
-                pressingEmpty = false
-                handler.removeCallbacks(longPressRunnable)
-                handler.removeCallbacks(emptyLongPressRunnable)
+                cancelPendingPress()
             }
             return false
         }
@@ -212,11 +232,15 @@ internal class DesktopTouchController(
 
     override fun onRequestDisallowInterceptTouchEvent(disallowIntercept: Boolean) {
         if (disallowIntercept && !dragging) {
-            pressing = false
-            pressingEmpty = false
-            handler.removeCallbacks(longPressRunnable)
-            handler.removeCallbacks(emptyLongPressRunnable)
+            cancelPendingPress()
         }
+    }
+
+    private fun cancelPendingPress() {
+        pressing = false
+        pressingEmpty = false
+        handler.removeCallbacks(longPressRunnable)
+        handler.removeCallbacks(emptyLongPressRunnable)
     }
 
     private fun toGridX(svX: Float): Float = svX - grid.left + scrollView.scrollX
@@ -231,6 +255,8 @@ internal class DesktopTouchController(
         val idx = live.indexOf(item)
         if (idx < 0) return
 
+        scrollView.getLocationOnScreen(svLoc)
+        overlay.getLocationOnScreen(overLoc)
         dragPos = idx
         pressing = false
         dragging = true
@@ -240,36 +266,44 @@ internal class DesktopTouchController(
         scrollView.parent?.requestDisallowInterceptTouchEvent(true)
 
         val bmp = captureBitmap(child)
+        child.getLocationOnScreen(tmpLoc)
+        originOverX = (tmpLoc[0] - overLoc[0]).toFloat()
+        originOverY = (tmpLoc[1] - overLoc[1]).toFloat()
         dragOffsetX = child.width * 0.5f
         dragOffsetY = child.height * 0.45f
-        child.alpha = 0.18f
+        child.alpha = 0f
 
-        overlay.startDrag(bmp, item is DesktopItem.AppItem)
+        overlay.startDrag(bmp, originOverX, originOverY, item is DesktopItem.AppItem)
         overlay.bringToFront()
         updateOverlayPosition()
     }
 
     private fun isInRemoveZone(): Boolean {
-        scrollView.getLocationOnScreen(svLoc)
-        overlay.getLocationOnScreen(overLoc)
         val ox = svLoc[0] - overLoc[0] + curSvX
         val oy = svLoc[1] - overLoc[1] + curSvY
         return overlay.isInsideRemoveZone(ox, oy)
     }
 
     private fun updateOverlayPosition() {
-        scrollView.getLocationOnScreen(svLoc)
-        overlay.getLocationOnScreen(overLoc)
         val ox = svLoc[0] - overLoc[0] + curSvX - dragOffsetX
         val oy = svLoc[1] - overLoc[1] + curSvY - dragOffsetY
         overlay.setDragPosition(ox, oy)
     }
 
+    private fun viewBoundsInOverlay(view: View): RectF {
+        view.getLocationOnScreen(tmpLoc)
+        val l = (tmpLoc[0] - overLoc[0]).toFloat()
+        val t = (tmpLoc[1] - overLoc[1]).toFloat()
+        return RectF(l, t, l + view.width, t + view.height)
+    }
+
     private fun evaluateHoverTarget() {
         if (draggedItem is DesktopItem.AppItem && isInRemoveZone()) {
+            restoreMergeHoverView()
             removeZoneHover = true
             mergeTargetItem = null
             dropSlotPos = -1
+            dropDestBoundsOver = null
             overlay.setRemoveHover(true)
             return
         }
@@ -300,8 +334,10 @@ internal class DesktopTouchController(
         }
 
         if (targetItem is DesktopItem.EmptySlotItem) {
+            restoreMergeHoverView()
             mergeTargetItem = null
             dropSlotPos = targetPos
+            dropDestBoundsOver = viewBoundsInOverlay(targetChild)
             showSlotHighlight(targetChild, null)
             return
         }
@@ -317,17 +353,19 @@ internal class DesktopTouchController(
 
         if (inMergeCore) {
             dropSlotPos = -1
+            dropDestBoundsOver = null
             setMergeTarget(targetItem, icX, icY)
         } else {
+            restoreMergeHoverView()
             mergeTargetItem = null
             dropSlotPos = targetPos
-            showSlotHighlight(targetChild, "Lepas untuk tukar posisi")
+            dropDestBoundsOver = viewBoundsInOverlay(targetChild)
+            showSlotHighlight(targetChild, "Drop to swap")
         }
     }
 
     private fun showSlotHighlight(targetChild: View, label: String?) {
         grid.getLocationOnScreen(gridLoc)
-        overlay.getLocationOnScreen(overLoc)
         val dx = (gridLoc[0] - overLoc[0]).toFloat()
         val dy = (gridLoc[1] - overLoc[1]).toFloat()
         val pad = 4f * density
@@ -342,70 +380,110 @@ internal class DesktopTouchController(
     }
 
     private fun setMergeTarget(item: DesktopItem, icX: Float, icY: Float) {
+        if (hoveredMergeItem !== item) {
+            restoreMergeHoverView()
+            hoveredMergeItem = item
+            grid.setCellScale(item, 1.14f)
+        }
         mergeTargetItem = item
         grid.getLocationOnScreen(gridLoc)
-        overlay.getLocationOnScreen(overLoc)
         val haloX = gridLoc[0] - overLoc[0] + icX
         val haloY = gridLoc[1] - overLoc[1] + icY
         val label = if (item is DesktopItem.FolderItem) {
-            "Lepas untuk masukkan ke folder"
+            "Drop to add to folder"
         } else {
-            "Lepas untuk buat folder"
+            "Drop to create folder"
         }
         overlay.setMergeHalo(true, haloX, haloY, label)
     }
 
+    private fun restoreMergeHoverView() {
+        hoveredMergeItem?.let { grid.setCellScale(it, 1f) }
+        hoveredMergeItem = null
+    }
+
     private fun clearHoverFeedback() {
+        restoreMergeHoverView()
         mergeTargetItem = null
         dropSlotPos = -1
+        dropDestBoundsOver = null
         removeZoneHover = false
         overlay.clearHover()
     }
 
     private fun updateAutoScroll() {
         if (removeZoneHover) {
-            if (autoScrollDir != 0) {
-                autoScrollDir = 0
-                handler.removeCallbacks(autoScrollRunnable)
-            }
+            stopAutoScroll()
             return
         }
         val topEdge = (44f * density).roundToInt() + topInsetPx
         val botEdge = (44f * density).roundToInt() + botInsetPx
-        val nextDir = when {
-            curSvY < topEdge -> -1
-            curSvY > scrollView.height - botEdge -> 1
-            else -> 0
+        val nextDir: Int
+        val strength: Float
+        when {
+            curSvY < topEdge -> {
+                nextDir = -1
+                strength = ((topEdge - curSvY) / max(1f, topEdge.toFloat())).coerceIn(0.25f, 1f)
+            }
+            curSvY > scrollView.height - botEdge -> {
+                nextDir = 1
+                strength = ((curSvY - (scrollView.height - botEdge)) / max(1f, botEdge.toFloat())).coerceIn(0.25f, 1f)
+            }
+            else -> {
+                nextDir = 0
+                strength = 0f
+            }
         }
+        autoScrollStrength = strength
         if (nextDir != autoScrollDir) {
             autoScrollDir = nextDir
-            handler.removeCallbacks(autoScrollRunnable)
+            choreographer.removeFrameCallback(autoScrollFrameCallback)
+            lastFrameNanos = 0L
             if (autoScrollDir != 0) {
-                handler.post(autoScrollRunnable)
+                choreographer.postFrameCallback(autoScrollFrameCallback)
             }
+        }
+    }
+
+    private fun stopAutoScroll() {
+        if (autoScrollDir != 0) {
+            autoScrollDir = 0
+            lastFrameNanos = 0L
+            choreographer.removeFrameCallback(autoScrollFrameCallback)
         }
     }
 
     private fun finishDragSession(cancelled: Boolean) {
         handler.removeCallbacks(longPressRunnable)
-        handler.removeCallbacks(autoScrollRunnable)
-        autoScrollDir = 0
+        stopAutoScroll()
 
         val dragItem = draggedItem
         val fromPos = dragPos
         val targetMerge = mergeTargetItem
         val targetDrop = dropSlotPos
+        val destBounds = dropDestBoundsOver
         val dropRemove = removeZoneHover
         val wasMoved = movedDuringDrag
+        val originX = originOverX
+        val originY = originOverY
 
-        overlay.stopDrag()
-        grid.restoreChildAlphas()
-        clearHoverFeedback()
+        restoreMergeHoverView()
         resetSessionState()
 
-        if (cancelled || dragItem == null) return
+        if (dragItem == null) {
+            overlay.stopDrag()
+            grid.restoreChildAlphas()
+            return
+        }
+
+        if (cancelled) {
+            animateReturnToOrigin(dragItem, originX, originY)
+            return
+        }
 
         if (!wasMoved) {
+            overlay.stopDrag()
+            grid.restoreChildAlphas()
             when (dragItem) {
                 is DesktopItem.FolderItem -> FolderDialogHelper.showFolderMenu(activity, dragItem)
                 is DesktopItem.AppItem -> manager.showAppMenu(dragItem)
@@ -415,17 +493,54 @@ internal class DesktopTouchController(
         }
 
         if (dropRemove && dragItem is DesktopItem.AppItem) {
-            manager.hideAppFromDesktop(dragItem)
+            activeDropAnimator = overlay.animateDropToRemove {
+                activeDropAnimator = null
+                overlay.stopDrag()
+                manager.hideAppFromDesktop(dragItem)
+                grid.restoreChildAlphas()
+            }
             return
         }
 
         if (targetMerge != null && dragItem is DesktopItem.AppItem) {
-            manager.mergeIntoFolder(dragItem, targetMerge)
+            val targetView = grid.findViewForItem(targetMerge)
+            if (targetView != null) {
+                targetView.getLocationOnScreen(tmpLoc)
+                val cx = (tmpLoc[0] - overLoc[0]) + targetView.width * 0.5f
+                val cy = (tmpLoc[1] - overLoc[1]) + DesktopGridView.getIconCenterYInCell(targetView)
+                activeDropAnimator = overlay.animateDropIntoFolder(cx, cy) {
+                    activeDropAnimator = null
+                    val folder = manager.mergeIntoFolder(dragItem, targetMerge)
+                    overlay.stopDrag()
+                    grid.restoreChildAlphas()
+                    if (folder != null) {
+                        grid.bounceItem(folder)
+                    }
+                }
+                return
+            }
+        }
+
+        if (targetDrop >= 0 && targetDrop != fromPos && destBounds != null) {
+            manager.swapSlots(fromPos, targetDrop, animateChanges = true, hiddenDropItem = dragItem)
+            activeDropAnimator = overlay.animateDropToBounds(destBounds) {
+                activeDropAnimator = null
+                overlay.stopDrag()
+                grid.revealItem(dragItem)
+                grid.restoreChildAlphas()
+            }
             return
         }
 
-        if (targetDrop >= 0 && targetDrop != fromPos) {
-            manager.swapSlots(fromPos, targetDrop)
+        animateReturnToOrigin(dragItem, originX, originY)
+    }
+
+    private fun animateReturnToOrigin(dragItem: DesktopItem, originX: Float, originY: Float) {
+        activeDropAnimator = overlay.animateReturnTo(originX, originY) {
+            activeDropAnimator = null
+            overlay.stopDrag()
+            grid.revealItem(dragItem)
+            grid.restoreChildAlphas()
         }
     }
 
@@ -439,6 +554,7 @@ internal class DesktopTouchController(
         draggedItem = null
         dragPos = -1
         dropSlotPos = -1
+        dropDestBoundsOver = null
         removeZoneHover = false
         mergeTargetItem = null
     }
@@ -484,7 +600,7 @@ internal class DesktopTouchController(
         return bmp
     }
 
-    /** Transparent full-screen overlay drawing lifted icon, Remove pill, slot preview, and folder halo. */
+    /** Transparent full-screen overlay drawing lifted icon, Remove pill, slot preview, and folder halo transitions. */
     private class DragOverlayView(ctx: Context, private val density: Float) : View(ctx) {
         private val haloFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb(95, 255, 255, 255)
@@ -533,14 +649,22 @@ internal class DesktopTouchController(
         private var dragBitmap: Bitmap? = null
         private var dragX = 0f
         private var dragY = 0f
+        private var dragScale = 1f
+        private var dragAlpha = 235
         private var showHalo = false
         private var haloX = 0f
         private var haloY = 0f
+        private var haloScale = 1f
+        private var haloAlpha = 1f
         private var showSlotBox = false
         private var showRemoveZone = false
         private var removeHovered = false
         private var hint: String? = null
         private var topInsetPx = 0
+
+        private var pickupAnim: ValueAnimator? = null
+        private var haloAnim: ValueAnimator? = null
+        private var scaleAnim: ValueAnimator? = null
 
         init {
             visibility = GONE
@@ -555,24 +679,45 @@ internal class DesktopTouchController(
             }
         }
 
-        fun startDrag(bmp: Bitmap, allowRemove: Boolean) {
+        fun startDrag(bmp: Bitmap, startX: Float, startY: Float, allowRemove: Boolean) {
+            cancelInternalAnims()
             dragBitmap = bmp
+            dragX = startX
+            dragY = startY
+            dragScale = 1f
+            dragAlpha = 240
             showHalo = false
+            haloScale = 0f
+            haloAlpha = 0f
             showSlotBox = false
             showRemoveZone = allowRemove
             removeHovered = false
             hint = null
             visibility = VISIBLE
+
+            pickupAnim = ValueAnimator.ofFloat(1f, 1.12f).apply {
+                duration = 130L
+                interpolator = DecelerateInterpolator()
+                addUpdateListener {
+                    dragScale = it.animatedValue as Float
+                    invalidate()
+                }
+                start()
+            }
             invalidate()
         }
 
         fun setRemoveHover(hovered: Boolean) {
             if (removeHovered == hovered && !hovered) return
+            val changed = removeHovered != hovered
             removeHovered = hovered
             if (hovered) {
                 showHalo = false
                 showSlotBox = false
                 hint = null
+                if (changed) animateDragScale(0.92f)
+            } else if (changed) {
+                animateDragScale(1.12f)
             }
             invalidate()
         }
@@ -590,7 +735,10 @@ internal class DesktopTouchController(
         }
 
         fun setSlotBox(active: Boolean, l: Float, t: Float, r: Float, b: Float, label: String?) {
-            showHalo = false
+            if (showHalo) {
+                showHalo = false
+                animateDragScale(1.12f)
+            }
             showSlotBox = active
             slotRect.set(l, t, r, b)
             hint = label
@@ -598,15 +746,37 @@ internal class DesktopTouchController(
         }
 
         fun setMergeHalo(active: Boolean, x: Float, y: Float, label: String?) {
+            val newlyActive = !showHalo && active
             showSlotBox = false
             showHalo = active
             haloX = x
             haloY = y
             hint = label
-            invalidate()
+            if (newlyActive) {
+                animateDragScale(0.92f)
+                haloAnim?.cancel()
+                haloAnim = ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = 160L
+                    interpolator = OvershootInterpolator(1.3f)
+                    addUpdateListener {
+                        val t = it.animatedValue as Float
+                        haloScale = 0.6f + 0.4f * t
+                        haloAlpha = t.coerceIn(0f, 1f)
+                        invalidate()
+                    }
+                    start()
+                }
+            } else {
+                haloScale = 1f
+                haloAlpha = 1f
+                invalidate()
+            }
         }
 
         fun clearHover() {
+            if (showHalo) {
+                animateDragScale(1.12f)
+            }
             showHalo = false
             showSlotBox = false
             removeHovered = false
@@ -614,7 +784,175 @@ internal class DesktopTouchController(
             invalidate()
         }
 
+        fun animateDropIntoFolder(targetCenterX: Float, targetCenterY: Float, onComplete: () -> Unit): ValueAnimator {
+            cancelInternalAnims()
+            showSlotBox = false
+            showRemoveZone = false
+            hint = null
+            val bmp = dragBitmap
+            val startX = dragX
+            val startY = dragY
+            val endX = targetCenterX - (bmp?.width ?: 0) * 0.5f
+            val endY = targetCenterY - (bmp?.height ?: 0) * 0.5f
+            val startScale = dragScale
+            val startHaloScale = haloScale
+
+            return ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 210L
+                interpolator = DecelerateInterpolator(1.5f)
+                addUpdateListener {
+                    val t = it.animatedValue as Float
+                    dragX = startX + (endX - startX) * t
+                    dragY = startY + (endY - startY) * t
+                    dragScale = startScale + (0.30f - startScale) * t
+                    dragAlpha = (240 * (1f - t)).roundToInt().coerceIn(0, 255)
+                    haloScale = startHaloScale + 0.35f * t
+                    haloAlpha = (1f - t).coerceIn(0f, 1f)
+                    invalidate()
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    private var finished = false
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (!finished) {
+                            finished = true
+                            onComplete()
+                        }
+                    }
+                })
+                start()
+            }
+        }
+
+        fun animateDropToRemove(onComplete: () -> Unit): ValueAnimator {
+            cancelInternalAnims()
+            showHalo = false
+            showSlotBox = false
+            hint = null
+            val bmp = dragBitmap
+            val startX = dragX
+            val startY = dragY
+            val endX = width * 0.5f - (bmp?.width ?: 0) * 0.5f
+            val endY = (topInsetPx + 38f * density) - (bmp?.height ?: 0) * 0.5f
+            val startScale = dragScale
+
+            return ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 170L
+                interpolator = DecelerateInterpolator(1.5f)
+                addUpdateListener {
+                    val t = it.animatedValue as Float
+                    dragX = startX + (endX - startX) * t
+                    dragY = startY + (endY - startY) * t
+                    dragScale = startScale + (0.25f - startScale) * t
+                    dragAlpha = (240 * (1f - t)).roundToInt().coerceIn(0, 255)
+                    invalidate()
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    private var finished = false
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (!finished) {
+                            finished = true
+                            onComplete()
+                        }
+                    }
+                })
+                start()
+            }
+        }
+
+        fun animateDropToBounds(dest: RectF, onComplete: () -> Unit): ValueAnimator {
+            cancelInternalAnims()
+            showHalo = false
+            showSlotBox = false
+            showRemoveZone = false
+            hint = null
+            val startX = dragX
+            val startY = dragY
+            val endX = dest.left
+            val endY = dest.top
+            val startScale = dragScale
+
+            return ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 185L
+                interpolator = DecelerateInterpolator(1.6f)
+                addUpdateListener {
+                    val t = it.animatedValue as Float
+                    dragX = startX + (endX - startX) * t
+                    dragY = startY + (endY - startY) * t
+                    dragScale = startScale + (1f - startScale) * t
+                    dragAlpha = 255
+                    invalidate()
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    private var finished = false
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (!finished) {
+                            finished = true
+                            onComplete()
+                        }
+                    }
+                })
+                start()
+            }
+        }
+
+        fun animateReturnTo(originX: Float, originY: Float, onComplete: () -> Unit): ValueAnimator {
+            cancelInternalAnims()
+            showHalo = false
+            showSlotBox = false
+            showRemoveZone = false
+            hint = null
+            val startX = dragX
+            val startY = dragY
+            val startScale = dragScale
+
+            return ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 175L
+                interpolator = DecelerateInterpolator(1.5f)
+                addUpdateListener {
+                    val t = it.animatedValue as Float
+                    dragX = startX + (originX - startX) * t
+                    dragY = startY + (originY - startY) * t
+                    dragScale = startScale + (1f - startScale) * t
+                    dragAlpha = 255
+                    invalidate()
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    private var finished = false
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (!finished) {
+                            finished = true
+                            onComplete()
+                        }
+                    }
+                })
+                start()
+            }
+        }
+
+        private fun animateDragScale(target: Float) {
+            scaleAnim?.cancel()
+            scaleAnim = ValueAnimator.ofFloat(dragScale, target).apply {
+                duration = 120L
+                interpolator = DecelerateInterpolator()
+                addUpdateListener {
+                    dragScale = it.animatedValue as Float
+                    invalidate()
+                }
+                start()
+            }
+        }
+
+        private fun cancelInternalAnims() {
+            pickupAnim?.cancel()
+            haloAnim?.cancel()
+            scaleAnim?.cancel()
+            pickupAnim = null
+            haloAnim = null
+            scaleAnim = null
+        }
+
         fun stopDrag() {
+            cancelInternalAnims()
             dragBitmap?.let { if (!it.isRecycled) it.recycle() }
             dragBitmap = null
             showHalo = false
@@ -649,9 +987,12 @@ internal class DesktopTouchController(
                 canvas.drawRoundRect(slotRect, r, r, slotFill)
                 canvas.drawRoundRect(slotRect, r, r, slotStroke)
             }
-            if (showHalo) {
-                canvas.drawCircle(haloX, haloY, 40f * density, haloFill)
-                canvas.drawCircle(haloX, haloY, 40f * density, haloStroke)
+            if (showHalo && haloAlpha > 0f) {
+                val radius = 42f * density * haloScale
+                haloFill.alpha = (95 * haloAlpha).roundToInt().coerceIn(0, 255)
+                haloStroke.alpha = (220 * haloAlpha).roundToInt().coerceIn(0, 255)
+                canvas.drawCircle(haloX, haloY, radius, haloFill)
+                canvas.drawCircle(haloX, haloY, radius, haloStroke)
             }
             hint?.let { txt ->
                 val tw = hintText.measureText(txt)
@@ -666,12 +1007,12 @@ internal class DesktopTouchController(
                 canvas.drawText(txt, cx, cy + 4.5f * density, hintText)
             }
             val bmp = dragBitmap
-            if (bmp != null && !bmp.isRecycled) {
+            if (bmp != null && !bmp.isRecycled && dragAlpha > 0) {
                 canvas.save()
                 val cx = dragX + bmp.width * 0.5f
                 val cy = dragY + bmp.height * 0.5f
-                canvas.scale(1.08f, 1.08f, cx, cy)
-                bmpPaint.alpha = 235
+                canvas.scale(dragScale, dragScale, cx, cy)
+                bmpPaint.alpha = dragAlpha
                 canvas.drawBitmap(bmp, dragX, dragY, bmpPaint)
                 canvas.restore()
             }

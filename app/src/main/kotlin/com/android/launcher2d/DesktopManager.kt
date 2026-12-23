@@ -212,25 +212,36 @@ internal class DesktopManager(
         }
     }
 
-    private fun placeInNearestEmptySlot(item: DesktopItem, preferredIdx: Int) {
+    private fun placeExtractedAppNear(item: DesktopItem, anchorIdx: Int) {
         val n = liveItems.size
-        if (preferredIdx in 0 until n && liveItems[preferredIdx] is DesktopItem.EmptySlotItem) {
-            liveItems[preferredIdx] = item
-            return
-        }
-        for (d in 1 until n) {
-            val right = preferredIdx + d
-            if (right in 0 until n && liveItems[right] is DesktopItem.EmptySlotItem) {
-                liveItems[right] = item
-                return
-            }
-            val left = preferredIdx - d
-            if (left in 0 until n && liveItems[left] is DesktopItem.EmptySlotItem) {
-                liveItems[left] = item
+        val firstOccupied = liveItems.indexOfFirst { it !is DesktopItem.EmptySlotItem }
+        val lastOccupied = liveItems.indexOfLast { it !is DesktopItem.EmptySlotItem }
+
+        val searchStart = if (anchorIdx >= 0) anchorIdx + 1 else max(0, firstOccupied)
+        for (i in searchStart until n) {
+            if (liveItems[i] is DesktopItem.EmptySlotItem) {
+                liveItems[i] = item
                 return
             }
         }
-        liveItems.add(item)
+
+        if (anchorIdx >= 0 && firstOccupied >= 0) {
+            val span = max(1, currentSpanCount)
+            val rowStart = max(firstOccupied, (anchorIdx / span) * span)
+            for (i in anchorIdx - 1 downTo rowStart) {
+                if (liveItems[i] is DesktopItem.EmptySlotItem) {
+                    liveItems[i] = item
+                    return
+                }
+            }
+        }
+
+        val appendIdx = if (lastOccupied >= 0) lastOccupied + 1 else 0
+        if (appendIdx < n && liveItems[appendIdx] is DesktopItem.EmptySlotItem) {
+            liveItems[appendIdx] = item
+        } else {
+            liveItems.add(appendIdx.coerceIn(0, n), item)
+        }
     }
 
     fun hideAppFromDesktop(app: DesktopItem.AppItem?) {
@@ -243,7 +254,7 @@ internal class DesktopManager(
         store.hideApp(app)
         syncGridLayout(false)
         store.saveFromLiveList(liveItems)
-        grid.setItems(liveItems)
+        grid.setItems(liveItems, animateChanges = true)
     }
 
     private fun restoreHiddenApps(keys: List<String>) {
@@ -257,7 +268,7 @@ internal class DesktopManager(
         }
         syncGridLayout(false)
         store.saveFromLiveList(liveItems)
-        grid.setItems(liveItems)
+        grid.setItems(liveItems, animateChanges = true)
     }
 
     private fun placeInPreferredDesktopSlot(item: DesktopItem) {
@@ -273,50 +284,54 @@ internal class DesktopManager(
                 return
             }
         }
-        for (i in 0 until start) {
-            if (liveItems[i] is DesktopItem.EmptySlotItem) {
-                liveItems[i] = item
-                return
-            }
-        }
         liveItems.add(item)
     }
 
     fun getLiveItems(): List<DesktopItem> = liveItems
 
-    fun swapSlots(fromPos: Int, toPos: Int) {
+    fun swapSlots(
+        fromPos: Int,
+        toPos: Int,
+        animateChanges: Boolean = true,
+        hiddenDropItem: DesktopItem? = null
+    ) {
         if (fromPos !in 0 until liveItems.size || toPos !in 0 until liveItems.size) return
         if (fromPos == toPos) return
         store.isUserCustomized = true
         Collections.swap(liveItems, fromPos, toPos)
         syncGridLayout(false)
         store.saveFromLiveList(liveItems)
-        grid.setItems(liveItems)
+        grid.setItems(liveItems, animateChanges = animateChanges, hiddenItem = hiddenDropItem)
     }
 
-    fun mergeIntoFolder(dragged: DesktopItem.AppItem, target: DesktopItem) {
+    fun mergeIntoFolder(dragged: DesktopItem.AppItem, target: DesktopItem): DesktopItem.FolderItem? {
         val dragIdx = liveItems.indexOf(dragged)
         val targetIdx = liveItems.indexOf(target)
-        if (dragIdx < 0 || targetIdx < 0 || dragIdx == targetIdx) return
+        if (dragIdx < 0 || targetIdx < 0 || dragIdx == targetIdx) return null
 
         store.isUserCustomized = true
         store.unmarkDetached(dragged)
+        val resultFolder: DesktopItem.FolderItem
         if (target is DesktopItem.FolderItem) {
             if (dragged !in target.items) {
                 target.items.add(dragged)
             }
             target.refreshIcon(activity)
             liveItems[dragIdx] = DesktopItem.EmptySlotItem()
+            resultFolder = target
         } else if (target is DesktopItem.AppItem) {
             store.unmarkDetached(target)
-            val folder = store.createUserFolder(activity, "Folder", listOf(target, dragged), null)
-            liveItems[targetIdx] = folder
+            resultFolder = store.createUserFolder(activity, "Folder", listOf(target, dragged), null)
+            liveItems[targetIdx] = resultFolder
             liveItems[dragIdx] = DesktopItem.EmptySlotItem()
+        } else {
+            return null
         }
 
         syncGridLayout(false)
         store.saveFromLiveList(liveItems)
-        grid.setItems(liveItems)
+        grid.setItems(liveItems, animateChanges = true)
+        return resultFolder
     }
 
     private fun syncGridLayout(notifyView: Boolean) {
@@ -670,34 +685,39 @@ internal class DesktopManager(
             if (!folder.items.remove(app)) return
             mgr.store.markDetached(app)
 
+            val savedScrollY = mgr.scrollView.scrollY
             val folderIdx = mgr.liveItems.indexOf(folder)
             if (folder.items.isEmpty()) {
                 mgr.store.removeFolderMeta(folder)
                 if (folderIdx >= 0) {
                     mgr.liveItems[folderIdx] = app
                 } else {
-                    mgr.placeInNearestEmptySlot(app, 0)
+                    mgr.placeExtractedAppNear(app, -1)
                 }
             } else if (folder.items.size == 1) {
                 val last = folder.items[0]
                 mgr.store.removeFolderMeta(folder)
                 if (folderIdx >= 0) {
                     mgr.liveItems[folderIdx] = last
-                    mgr.placeInNearestEmptySlot(app, folderIdx + 1)
+                    mgr.placeExtractedAppNear(app, folderIdx)
                 } else {
-                    mgr.placeInNearestEmptySlot(last, 0)
-                    mgr.placeInNearestEmptySlot(app, 0)
+                    mgr.placeExtractedAppNear(last, -1)
+                    mgr.placeExtractedAppNear(app, -1)
                 }
             } else {
                 folder.refreshIcon(mgr.activity)
-                val hint = if (folderIdx >= 0) folderIdx + 1 else 0
-                mgr.placeInNearestEmptySlot(app, hint)
+                mgr.placeExtractedAppNear(app, folderIdx)
             }
 
             mgr.store.isUserCustomized = true
             mgr.syncGridLayout(false)
             mgr.store.saveFromLiveList(mgr.liveItems)
-            mgr.grid.setItems(mgr.liveItems)
+            mgr.grid.setItems(mgr.liveItems, animateChanges = true)
+            mgr.scrollView.post {
+                if (mgr.scrollView.scrollY != savedScrollY) {
+                    mgr.scrollView.scrollTo(0, savedScrollY)
+                }
+            }
         }
 
         private fun sameSlotArrangement(a: List<DesktopItem>, b: List<DesktopItem>): Boolean {

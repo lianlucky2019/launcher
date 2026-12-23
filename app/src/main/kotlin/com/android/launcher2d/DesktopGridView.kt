@@ -8,10 +8,14 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import java.util.IdentityHashMap
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -77,6 +81,7 @@ internal class DesktopGridView(
     private var spanCount = 3
     private var measuredRowHeightValue = 0
     private var clickListener: ItemClickListener? = null
+    private var pendingPreDrawListener: ViewTreeObserver.OnPreDrawListener? = null
 
     init {
         clipChildren = false
@@ -104,37 +109,161 @@ internal class DesktopGridView(
     fun getMeasuredRowHeight(): Int =
         if (measuredRowHeightValue > 0) measuredRowHeightValue else (106f * density).roundToInt()
 
-    fun setItems(list: List<DesktopItem>?) {
+    fun setItems(
+        list: List<DesktopItem>?,
+        animateChanges: Boolean = false,
+        hiddenItem: DesktopItem? = null,
+        skipAnimItem: DesktopItem? = null
+    ) {
+        val oldByIdentity = if (animateChanges) IdentityHashMap<DesktopItem, IntArray>() else null
+        val oldByKey = if (animateChanges) HashMap<String, IntArray>() else null
+        if (animateChanges && oldByIdentity != null && oldByKey != null) {
+            val limit = minOf(childCount, items.size)
+            for (i in 0 until limit) {
+                val item = items[i]
+                if (item is DesktopItem.EmptySlotItem) continue
+                val child = getChildAt(i)
+                val pos = intArrayOf(
+                    (child.left + child.translationX).roundToInt(),
+                    (child.top + child.translationY).roundToInt()
+                )
+                oldByIdentity[item] = pos
+                val k = item.key()
+                if (k.isNotEmpty() && item !is DesktopItem.FolderItem) {
+                    oldByKey[k] = pos
+                }
+            }
+        }
+
         items.clear()
         if (list != null) {
             items.addAll(list)
         }
-        rebuildChildren()
+        rebuildChildren(hiddenItem)
+
+        if (animateChanges && oldByIdentity != null && oldByKey != null && oldByIdentity.isNotEmpty()) {
+            schedulePositionAnimations(oldByIdentity, oldByKey, skipAnimItem ?: hiddenItem)
+        }
     }
 
-    fun notifyFolderReordered() {
-        rebuildChildren()
+    private fun schedulePositionAnimations(
+        oldByIdentity: IdentityHashMap<DesktopItem, IntArray>,
+        oldByKey: Map<String, IntArray>,
+        skipItem: DesktopItem?
+    ) {
+        pendingPreDrawListener?.let {
+            viewTreeObserver.removeOnPreDrawListener(it)
+            pendingPreDrawListener = null
+        }
+        val listener = object : ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                viewTreeObserver.removeOnPreDrawListener(this)
+                if (pendingPreDrawListener === this) {
+                    pendingPreDrawListener = null
+                }
+                val limit = minOf(childCount, items.size)
+                for (i in 0 until limit) {
+                    val item = items[i]
+                    if (item is DesktopItem.EmptySlotItem || item === skipItem) continue
+                    val oldPos = oldByIdentity[item] ?: oldByKey[item.key()] ?: continue
+                    val child = getChildAt(i)
+                    val dx = (oldPos[0] - child.left).toFloat()
+                    val dy = (oldPos[1] - child.top).toFloat()
+                    if (dx != 0f || dy != 0f) {
+                        child.animate().cancel()
+                        child.translationX = dx
+                        child.translationY = dy
+                        child.animate()
+                            .translationX(0f)
+                            .translationY(0f)
+                            .setDuration(190L)
+                            .setInterpolator(DecelerateInterpolator(1.6f))
+                            .start()
+                    }
+                }
+                return true
+            }
+        }
+        pendingPreDrawListener = listener
+        viewTreeObserver.addOnPreDrawListener(listener)
+    }
+
+    fun findViewForItem(target: DesktopItem?): View? {
+        if (target == null) return null
+        val idx = items.indexOf(target)
+        if (idx in 0 until childCount) {
+            return getChildAt(idx)
+        }
+        val key = target.key()
+        if (key.isNotEmpty()) {
+            val limit = minOf(childCount, items.size)
+            for (i in 0 until limit) {
+                if (items[i].key() == key) return getChildAt(i)
+            }
+        }
+        return null
+    }
+
+    fun revealItem(target: DesktopItem?) {
+        findViewForItem(target)?.let { view ->
+            view.animate().cancel()
+            view.alpha = 1f
+            view.scaleX = 1f
+            view.scaleY = 1f
+        }
+    }
+
+    fun setCellScale(target: DesktopItem?, scale: Float) {
+        val view = findViewForItem(target) ?: return
+        view.animate()
+            .scaleX(scale)
+            .scaleY(scale)
+            .setDuration(130L)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+    }
+
+    fun bounceItem(target: DesktopItem?) {
+        val view = findViewForItem(target) ?: return
+        view.animate().cancel()
+        view.scaleX = 1.16f
+        view.scaleY = 1.16f
+        view.animate()
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(220L)
+            .setInterpolator(OvershootInterpolator(1.5f))
+            .start()
     }
 
     fun restoreChildAlphas() {
         val limit = minOf(childCount, items.size)
         for (i in 0 until limit) {
             if (items[i] !is DesktopItem.EmptySlotItem) {
-                getChildAt(i).alpha = 1f
+                val child = getChildAt(i)
+                child.alpha = 1f
+                if (child.scaleX != 1f || child.scaleY != 1f) {
+                    child.animate()
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .setDuration(130L)
+                        .setInterpolator(DecelerateInterpolator())
+                        .start()
+                }
             }
         }
     }
 
-    private fun rebuildChildren() {
+    private fun rebuildChildren(hiddenItem: DesktopItem?) {
         removeAllViews()
         val ctx = context
         for (item in items) {
-            addView(buildCellView(ctx, item))
+            addView(buildCellView(ctx, item, hiddenItem))
         }
         requestLayout()
     }
 
-    private fun buildCellView(ctx: Context, item: DesktopItem): View {
+    private fun buildCellView(ctx: Context, item: DesktopItem, hiddenItem: DesktopItem?): View {
         val cell = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL or Gravity.TOP
@@ -170,7 +299,7 @@ internal class DesktopGridView(
             cell.isFocusable = false
         } else {
             cell.visibility = VISIBLE
-            cell.alpha = 1f
+            cell.alpha = if (item === hiddenItem) 0f else 1f
             iconView.setImageDrawable(item.icon)
             labelView.text = item.label
             cell.contentDescription = item.label

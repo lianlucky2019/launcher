@@ -4,7 +4,6 @@ import android.content.Context
 import android.content.SharedPreferences
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.Collections
 import java.util.IdentityHashMap
 import kotlin.math.max
 
@@ -29,6 +28,7 @@ internal class LayoutStore(ctx: Context) {
     private val hiddenKeys = HashSet<String>()
     private val hiddenApps = mutableListOf<DesktopItem.AppItem>()
     private var nextSeq = 1
+    private var noCatMigrated = false
     var isUserCustomized = false
 
     init {
@@ -104,7 +104,8 @@ internal class LayoutStore(ctx: Context) {
         if (!hasSavedRawLayout()) {
             hiddenKeys.clear()
             hiddenApps.clear()
-            val initial = buildCategorizedInitialLayout(ctx, safeInstalled)
+            noCatMigrated = true
+            val initial = buildInitialLayout(ctx, safeInstalled)
             trimTrailingEmpties(initial)
             saveFromLiveList(initial)
             return initial
@@ -124,46 +125,25 @@ internal class LayoutStore(ctx: Context) {
             pool[hk]?.let { hiddenApps.add(it) }
         }
 
-        val savedSlots = loadSavedSlots()
+        val savedSlots = loadSavedSlots(JSON_SLOTS)
+        val legacyDockSlots = loadSavedSlots(JSON_DOCK)
         val result = mutableListOf<DesktopItem>()
         val consumed = HashSet<String>()
         folderMetaMap.clear()
 
-        for (slot in savedSlots) {
-            when (slot.type) {
-                "e" -> result.add(DesktopItem.EmptySlotItem())
-                "i" -> {
-                    val live = pool[slot.key]
-                    if (live != null && slot.key !in consumed && slot.key !in hiddenKeys) {
-                        result.add(live)
-                        consumed.add(slot.key)
-                    } else {
-                        result.add(DesktopItem.EmptySlotItem())
-                    }
-                }
-                "f" -> {
-                    val liveChildren = mutableListOf<DesktopItem.AppItem>()
-                    for (ak in slot.appKeys) {
-                        val cand = pool[ak]
-                        if (cand != null && ak !in consumed && ak !in hiddenKeys) {
-                            liveChildren.add(cand)
-                            consumed.add(ak)
-                        }
-                    }
-                    when {
-                        liveChildren.size == 1 -> result.add(liveChildren[0])
-                        liveChildren.size >= 2 -> {
-                            val title = slot.folderName.ifEmpty { "Folder" }
-                            val folder = DesktopItem.FolderItem(ctx, title, liveChildren)
-                            val fid = slot.folderId.ifEmpty { "uf_${nextSeq++}" }
-                            folderMetaMap[folder] = FolderMeta(fid, slot.categoryKey)
-                            result.add(folder)
-                        }
-                        else -> result.add(DesktopItem.EmptySlotItem())
-                    }
+        val unwrapOldCategories = !noCatMigrated
+        restoreSlotsInto(ctx, savedSlots, pool, consumed, result, unwrapOldCategories)
+        // Restore any items that were previously placed in the removed dock partition back to desktop.
+        if (legacyDockSlots.isNotEmpty()) {
+            val migratedDockItems = mutableListOf<DesktopItem>()
+            restoreSlotsInto(ctx, legacyDockSlots, pool, consumed, migratedDockItems, unwrapOldCategories)
+            for (item in migratedDockItems) {
+                if (item !is DesktopItem.EmptySlotItem) {
+                    placeNewcomerOnDesktop(result, item, savedSlots.isNotEmpty())
                 }
             }
         }
+        noCatMigrated = true
 
         val newcomers = mutableListOf<DesktopItem.AppItem>()
         for (app in safeInstalled) {
@@ -178,13 +158,15 @@ internal class LayoutStore(ctx: Context) {
             val k = keyOf(app)
             if (!AppCategorizer.isPinnedOutside(app) && k !in detachedKeys) {
                 val cat = AppCategorizer.categorize(app)
-                val target = findMatchingCategoryFolder(result, cat)
-                if (target != null) {
-                    if (app !in target.items) {
-                        target.items.add(app)
+                if (cat == AppCategorizer.CAT_GOOGLE) {
+                    val target = findMatchingCategoryFolder(result, cat)
+                    if (target != null) {
+                        if (app !in target.items) {
+                            target.items.add(app)
+                        }
+                        target.refreshIcon(ctx)
+                        continue
                     }
-                    target.refreshIcon(ctx)
-                    continue
                 }
             }
             placeNewcomerOnDesktop(result, app, savedSlots.isNotEmpty())
@@ -198,13 +180,70 @@ internal class LayoutStore(ctx: Context) {
         return result
     }
 
-    private fun buildCategorizedInitialLayout(
+    private fun restoreSlotsInto(
+        ctx: Context?,
+        savedSlots: List<SavedSlot>,
+        pool: Map<String, DesktopItem.AppItem>,
+        consumed: MutableSet<String>,
+        out: MutableList<DesktopItem>,
+        unwrapNonGoogleCategories: Boolean
+    ) {
+        for (slot in savedSlots) {
+            when (slot.type) {
+                "e" -> out.add(DesktopItem.EmptySlotItem())
+                "i" -> {
+                    val live = pool[slot.key]
+                    if (live != null && slot.key !in consumed && slot.key !in hiddenKeys) {
+                        out.add(live)
+                        consumed.add(slot.key)
+                    } else {
+                        out.add(DesktopItem.EmptySlotItem())
+                    }
+                }
+                "f" -> {
+                    val liveChildren = mutableListOf<DesktopItem.AppItem>()
+                    for (ak in slot.appKeys) {
+                        val cand = pool[ak]
+                        if (cand != null && ak !in consumed && ak !in hiddenKeys) {
+                            liveChildren.add(cand)
+                            consumed.add(ak)
+                        }
+                    }
+                    val shouldUnwrap = unwrapNonGoogleCategories &&
+                        slot.categoryKey != null &&
+                        slot.categoryKey != AppCategorizer.CAT_GOOGLE
+                    if (shouldUnwrap) {
+                        if (liveChildren.isEmpty()) {
+                            out.add(DesktopItem.EmptySlotItem())
+                        } else {
+                            out.addAll(liveChildren)
+                        }
+                    } else {
+                        when {
+                            liveChildren.size == 1 -> out.add(liveChildren[0])
+                            liveChildren.size >= 2 -> {
+                                val title = slot.folderName.ifEmpty { "Folder" }
+                                val folder = DesktopItem.FolderItem(ctx, title, liveChildren)
+                                val fid = slot.folderId.ifEmpty { "uf_${nextSeq++}" }
+                                folderMetaMap[folder] = FolderMeta(fid, slot.categoryKey)
+                                out.add(folder)
+                            }
+                            else -> out.add(DesktopItem.EmptySlotItem())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun buildInitialLayout(
         ctx: Context?,
         apps: List<DesktopItem.AppItem>
     ): MutableList<DesktopItem> {
         val result = mutableListOf<DesktopItem>()
         val outside = mutableListOf<DesktopItem>()
-        val buckets = LinkedHashMap<String, MutableList<DesktopItem.AppItem>>()
+        val googleApps = mutableListOf<DesktopItem.AppItem>()
+        val otherApps = mutableListOf<DesktopItem.AppItem>()
         val seen = HashSet<String>()
         folderMetaMap.clear()
 
@@ -215,29 +254,20 @@ internal class LayoutStore(ctx: Context) {
                 outside.add(app)
                 continue
             }
-            val cat = AppCategorizer.categorize(app)
-            buckets.getOrPut(cat) { mutableListOf() }.add(app)
+            if (AppCategorizer.categorize(app) == AppCategorizer.CAT_GOOGLE) {
+                googleApps.add(app)
+            } else {
+                otherApps.add(app)
+            }
         }
 
         result.addAll(outside)
-
-        val othersPool = mutableListOf<DesktopItem.AppItem>()
-        for (cat in AppCategorizer.ORDERED_CATEGORIES) {
-            val list = buckets[cat]
-            if (list.isNullOrEmpty()) continue
-            if (list.size >= 2) {
-                result.add(createUserFolder(ctx, cat, list, cat))
-            } else {
-                othersPool.addAll(list)
-            }
-        }
-        buckets[AppCategorizer.CAT_OTHERS]?.let { othersPool.addAll(it) }
-
-        if (othersPool.size >= 2) {
-            result.add(createUserFolder(ctx, AppCategorizer.CAT_OTHERS, othersPool, AppCategorizer.CAT_OTHERS))
+        if (googleApps.size >= 2) {
+            result.add(createUserFolder(ctx, AppCategorizer.CAT_GOOGLE, googleApps, AppCategorizer.CAT_GOOGLE))
         } else {
-            result.addAll(othersPool)
+            result.addAll(googleApps)
         }
+        result.addAll(otherApps)
 
         return result
     }
@@ -281,12 +311,6 @@ internal class LayoutStore(ctx: Context) {
                 return
             }
         }
-        for (i in 0 until start) {
-            if (result[i] is DesktopItem.EmptySlotItem) {
-                result[i] = newcomer
-                return
-            }
-        }
         result.add(newcomer)
     }
 
@@ -298,6 +322,7 @@ internal class LayoutStore(ctx: Context) {
             val root = JSONObject()
             root.put("nextSeq", nextSeq)
             root.put("customized", isUserCustomized)
+            root.put("noCatMigrated", true)
 
             val detachedArr = JSONArray()
             for (dk in detachedKeys) detachedArr.put(dk)
@@ -338,7 +363,7 @@ internal class LayoutStore(ctx: Context) {
                 }
                 slotsArr.put(obj)
             }
-            root.put("slots", slotsArr)
+            root.put(JSON_SLOTS, slotsArr)
             prefs.edit().putString(KEY_LAYOUT, root.toString()).apply()
         } catch (_: Throwable) {
         }
@@ -356,6 +381,7 @@ internal class LayoutStore(ctx: Context) {
             val root = JSONObject(raw)
             nextSeq = max(1, root.optInt("nextSeq", 1))
             isUserCustomized = !migratedFromV1 && root.optBoolean("customized", false)
+            noCatMigrated = !migratedFromV1 && root.optBoolean("noCatMigrated", false)
             root.optJSONArray("detached")?.let { det ->
                 for (i in 0 until det.length()) {
                     val s = det.optString(i, "")
@@ -372,20 +398,23 @@ internal class LayoutStore(ctx: Context) {
         }
     }
 
-    private fun loadSavedSlots(): List<SavedSlot> {
+    private fun loadSavedSlots(arrayKey: String): List<SavedSlot> {
         val out = mutableListOf<SavedSlot>()
         var raw = prefs.getString(KEY_LAYOUT, null)
         var migratingV1 = false
         if (raw.isNullOrEmpty()) {
+            if (arrayKey != JSON_SLOTS) return out
             raw = prefs.getString(KEY_LAYOUT_V1, null)
             migratingV1 = !raw.isNullOrEmpty()
         }
         if (raw.isNullOrEmpty()) return out
         try {
             val root = JSONObject(raw)
-            nextSeq = max(1, root.optInt("nextSeq", 1))
-            isUserCustomized = !migratingV1 && root.optBoolean("customized", false)
-            val arr = root.optJSONArray("slots") ?: return out
+            if (arrayKey == JSON_SLOTS) {
+                nextSeq = max(1, root.optInt("nextSeq", 1))
+                isUserCustomized = !migratingV1 && root.optBoolean("customized", false)
+            }
+            val arr = root.optJSONArray(arrayKey) ?: return out
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
                 when (o.optString("t", "")) {
@@ -427,6 +456,8 @@ internal class LayoutStore(ctx: Context) {
         private const val PREF_NAME = "android_desktop_prefs"
         private const val KEY_LAYOUT = "layout_v2"
         private const val KEY_LAYOUT_V1 = "layout_v1"
+        private const val JSON_SLOTS = "slots"
+        private const val JSON_DOCK = "dock"
 
         fun keyOf(item: DesktopItem?): String = item?.key().orEmpty()
 
