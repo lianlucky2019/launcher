@@ -23,7 +23,8 @@ import kotlin.math.roundToInt
 internal class DesktopGridView(
     ctx: Context,
     private val labelColor: Int,
-    private val showTextShadow: Boolean
+    private val showTextShadow: Boolean,
+    private val alignBottomWhenShorter: Boolean = false
 ) : ViewGroup(ctx) {
 
     fun interface ItemClickListener {
@@ -341,8 +342,14 @@ internal class DesktopGridView(
         }
 
         val rows = if (count == 0) 0 else (count + cols - 1) / cols
-        val totalH = paddingTop + paddingBottom + rows * rowH
-        setMeasuredDimension(totalW, max(totalH, suggestedMinimumHeight))
+        val contentH = paddingTop + paddingBottom + rows * rowH
+        val minH = max(contentH, suggestedMinimumHeight)
+        val measuredH = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY) {
+            max(minH, MeasureSpec.getSize(heightMeasureSpec))
+        } else {
+            minH
+        }
+        setMeasuredDimension(totalW, measuredH)
     }
 
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
@@ -354,12 +361,16 @@ internal class DesktopGridView(
         val hMargin = (2f * density).roundToInt()
 
         val count = childCount
+        val rows = if (count == 0) 0 else (count + cols - 1) / cols
+        val contentH = paddingTop + paddingBottom + rows * rowH
+        val extraTop = if (alignBottomWhenShorter) max(0, (b - t) - contentH) else 0
+
         for (i in 0 until count) {
             val child = getChildAt(i)
             val row = i / cols
             val col = i % cols
             val cellLeft = paddingLeft + col * colW + hMargin
-            val cellTop = paddingTop + row * rowH + vMargin
+            val cellTop = paddingTop + extraTop + row * rowH + vMargin
             child.layout(
                 cellLeft,
                 cellTop,

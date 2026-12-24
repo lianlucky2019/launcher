@@ -1022,6 +1022,6 @@ internal class DesktopTouchController(
     companion object {
         private const val MERGE_ZONE_RATIO_X = 0.28f
         private const val MERGE_ZONE_RATIO_Y = 0.30f
-        private const val EMPTY_LONG_PRESS_MS = 1500L
+        private const val EMPTY_LONG_PRESS_MS = 600L
     }
 }

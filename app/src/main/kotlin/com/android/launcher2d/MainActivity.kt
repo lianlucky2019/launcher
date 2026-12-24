@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
@@ -31,6 +32,7 @@ class MainActivity : Activity() {
     private val packageReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             AppCategorizer.invalidateCache()
+            IconPackManager.invalidateCache()
             reloadInstalledApps()
         }
     }
@@ -56,7 +58,7 @@ class MainActivity : Activity() {
         )
 
         val scrollView = DesktopGridView.DesktopScrollView(this)
-        val grid = DesktopGridView(this, Color.WHITE, true).apply {
+        val grid = DesktopGridView(this, Color.WHITE, true, alignBottomWhenShorter = true).apply {
             val pad = (8f * density).roundToInt()
             setPadding(pad, pad, pad, pad)
         }
@@ -128,6 +130,11 @@ class MainActivity : Activity() {
         }
     }
 
+    fun reloadIcons() {
+        IconPackManager.invalidateCache()
+        reloadInstalledApps()
+    }
+
     private fun reloadInstalledApps() {
         loaderExecutor.execute {
             if (destroyed) return@execute
@@ -145,11 +152,12 @@ class MainActivity : Activity() {
         val pm = packageManager
         val selfPkg = packageName
         val installed: List<ApplicationInfo> = try {
-            pm.getInstalledApplications(0)
+            pm.getInstalledApplications(PackageManager.GET_META_DATA)
         } catch (_: Throwable) {
             return out
         }
 
+        val shapeKey = IconPackManager.getCurrentShape(this)
         for (ai in installed) {
             val pkg = ai.packageName ?: continue
             if (pkg == selfPkg) continue
@@ -160,8 +168,12 @@ class MainActivity : Activity() {
             val ri = pm.resolveActivity(launchIntent, 0)
             val rawLabel = ri?.loadLabel(pm) ?: ai.loadLabel(pm)
             val label = rawLabel.toString().trim().ifEmpty { pkg }
-            val icon = ri?.loadIcon(pm) ?: ai.loadIcon(pm)
-            out.add(DesktopItem.AppItem(label, icon, ai))
+            val launchActivity = ri?.activityInfo?.name.orEmpty()
+            val rawIcon = IconPackManager.loadIconFromPack(this, pm, pkg, launchActivity)
+                ?: ri?.loadIcon(pm)
+                ?: ai.loadIcon(pm)
+            val icon = IconRenderer.applyIconShape(this, rawIcon, shapeKey)
+            out.add(DesktopItem.AppItem(label, icon, ai, launchActivity))
         }
 
         out.sortWith { a, b -> a.label.compareTo(b.label, ignoreCase = true) }

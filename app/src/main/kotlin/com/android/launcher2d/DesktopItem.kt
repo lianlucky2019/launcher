@@ -16,7 +16,8 @@ internal sealed class DesktopItem(
     class AppItem(
         label: String?,
         icon: Drawable?,
-        val appInfo: ApplicationInfo?
+        val appInfo: ApplicationInfo?,
+        val launchActivityName: String = ""
     ) : DesktopItem(label.orEmpty(), icon) {
         val packageName: String = appInfo?.packageName.orEmpty()
         val isSystemApp: Boolean =

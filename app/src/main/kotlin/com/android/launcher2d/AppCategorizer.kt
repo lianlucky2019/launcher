@@ -5,15 +5,19 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.os.Build
+import android.provider.Settings
 import java.util.Locale
 
-/** Classifies installed Google apps into the Google folder and allows core system utilities. */
+/** Classifies installed Google and Game apps into folders, excludes Settings, and allows system file utilities. */
 internal object AppCategorizer {
 
     const val CAT_GOOGLE = "Google"
+    const val CAT_GAMES = "Games"
 
-    val ORDERED_CATEGORIES: List<String> = listOf(CAT_GOOGLE)
+    val ORDERED_CATEGORIES: List<String> = listOf(CAT_GOOGLE, CAT_GAMES)
 
+    private const val FLAG_IS_GAME = 0x02000000
     private const val PKG_SETTINGS = "com.android.settings"
 
     private val KNOWN_ALLOWED_SYSTEM_PKGS = setOf(
@@ -77,11 +81,118 @@ internal object AppCategorizer {
         "com.chrome.canary"
     )
 
+    private val GAME_ENGINE_ACTIVITY_PREFIXES = arrayOf(
+        "com.unity3d.player.",
+        "org.cocos2dx.",
+        "org.godotengine.",
+        "com.epicgames.",
+        "com.yoyogames.",
+        "com.ansca.corona.",
+        "com.giderosmobile.",
+        "org.libsdl.app.SDLActivity"
+    )
+
+    private val GAME_PKG_PREFIXES = arrayOf(
+        "com.block.juggle",
+        "com.linkdesks.ibubble",
+        "com.tencent.ig",
+        "com.dts.freefire",
+        "com.roblox.",
+        "com.paradyme.roomrampage",
+        "com.studio27.melonplayground",
+        "com.mojang.",
+        "com.supercell.",
+        "com.mihoyo.",
+        "com.hoyoverse.",
+        "com.activision.",
+        "com.ea.game",
+        "com.gameloft.",
+        "com.rovio.",
+        "com.kiloo.",
+        "com.sybo.",
+        "com.imangi.",
+        "com.king.",
+        "com.playrix.",
+        "com.miniclip.",
+        "com.innersloth.",
+        "com.mobile.legends",
+        "jp.konami."
+    )
+
+    private val GAME_TOKENS = setOf(
+        "game", "games", "juggle", "ibubble", "bubble", "shooter", "puzzle",
+        "roblox", "minecraft", "mojang", "pubg", "mobilelegends", "mlbb",
+        "freefire", "garena", "supercell", "hoyoverse", "mihoyo", "genshin",
+        "honkai", "gameloft", "zynga", "rovio", "miniclip", "ketchapp",
+        "voodoo", "saygames", "habby", "innersloth", "amongus", "clash",
+        "brawl", "chess", "sudoku", "solitaire", "mahjong", "arcade",
+        "casino", "poker", "racing", "sniper", "zombie", "tycoon",
+        "subwaysurf", "templerun", "candycrush", "tetris", "ludo",
+        "domino", "efootball", "fifa", "codm", "valorant",
+        "roomrampage", "melonplayground"
+    )
+
+    private val DEFAULT_HIDDEN_DOWNLOAD_LABELS = setOf(
+        "downloads",
+        "download",
+        "download manager",
+        "unduhan"
+    )
+
+    private val DEFAULT_HIDDEN_DOWNLOAD_PKGS = setOf(
+        "com.android.providers.downloads.ui"
+    )
+
     @Volatile
     private var cachedDynamicFilePkgs: Set<String>? = null
 
+    @Volatile
+    private var cachedSettingsPkgs: Set<String>? = null
+
     fun invalidateCache() {
         cachedDynamicFilePkgs = null
+        cachedSettingsPkgs = null
+    }
+
+    /** Returns true for Settings and Downloads apps that start hidden (restorable via Restore Apps). */
+    fun isHiddenByDefault(ctx: Context?, item: DesktopItem.AppItem?): Boolean {
+        if (item == null) return false
+        val pkg = item.packageName.lowercase(Locale.US)
+        if (pkg.isEmpty()) return false
+        if (pkg == PKG_SETTINGS || (ctx != null && pkg in getSettingsPkgs(ctx))) {
+            return true
+        }
+        if (pkg in DEFAULT_HIDDEN_DOWNLOAD_PKGS || pkg.endsWith(".downloads.ui")) {
+            return true
+        }
+        if (item.isSystemApp) {
+            val cleanLbl = item.label.trim().lowercase(Locale.US)
+            if (cleanLbl in DEFAULT_HIDDEN_DOWNLOAD_LABELS) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun getSettingsPkgs(ctx: Context): Set<String> {
+        cachedSettingsPkgs?.let { return it }
+        val found = HashSet<String>()
+        found.add(PKG_SETTINGS)
+        try {
+            val pm = ctx.packageManager
+            if (pm != null) {
+                val ri = pm.resolveActivity(Intent(Settings.ACTION_SETTINGS), PackageManager.MATCH_DEFAULT_ONLY)
+                val actInfo = ri?.activityInfo
+                val ai = actInfo?.applicationInfo
+                val pkg = actInfo?.packageName?.lowercase(Locale.US).orEmpty()
+                if (pkg.isNotEmpty() && pkg != "android" && ai != null && (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0) {
+                    found.add(pkg)
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        cachedSettingsPkgs = found
+        return found
     }
 
     /** Allows Settings plus any device's built-in Downloads / Files / File Manager system apps. */
@@ -89,6 +200,9 @@ internal object AppCategorizer {
         if (packageName.isNullOrEmpty()) return false
         val lower = packageName.lowercase(Locale.US)
         if (lower in KNOWN_ALLOWED_SYSTEM_PKGS) {
+            return true
+        }
+        if (ctx != null && lower in getSettingsPkgs(ctx)) {
             return true
         }
         return ctx != null && lower in getDynamicFileDownloadPkgs(ctx)
@@ -140,14 +254,13 @@ internal object AppCategorizer {
         return found
     }
 
-    /** Returns true for system Settings so it always remains directly accessible on the desktop. */
-    fun isPinnedOutside(item: DesktopItem?): Boolean =
-        item is DesktopItem.AppItem && item.packageName == PKG_SETTINGS
-
-    /** Classifies Google apps into "Google", returning null for all other apps. */
+    /** Classifies Google apps into "Google" and games into "Games", returning null for other apps. */
     fun categorize(item: DesktopItem.AppItem?): String? {
-        val pkg = item?.packageName?.lowercase(Locale.US) ?: return null
-        return if (isGoogleApp(pkg)) CAT_GOOGLE else null
+        if (item == null) return null
+        val pkg = item.packageName.lowercase(Locale.US)
+        if (isGoogleApp(pkg)) return CAT_GOOGLE
+        if (isGameApp(item, pkg)) return CAT_GAMES
+        return null
     }
 
     private fun isGoogleApp(pkg: String): Boolean {
@@ -155,6 +268,57 @@ internal object AppCategorizer {
         return pkg in GOOGLE_EXACT_PKGS ||
             pkg.startsWith("com.google.android.") ||
             pkg.startsWith("com.google.earth") ||
-            pkg.startsWith("com.google.vr.")
+            pkg.startsWith("com.google.vr.") ||
+            pkg.startsWith("com.google.ar.")
+    }
+
+    private fun isGameApp(item: DesktopItem.AppItem, pkg: String): Boolean {
+        val ai = item.appInfo ?: return false
+        if ((ai.flags and FLAG_IS_GAME) != 0) return true
+        if (Build.VERSION.SDK_INT >= 26) {
+            if (ai.category == ApplicationInfo.CATEGORY_GAME) return true
+            val splits = ai.splitNames
+            if (splits != null) {
+                for (split in splits) {
+                    if (split != null && split.lowercase(Locale.US).contains("game")) {
+                        return true
+                    }
+                }
+            }
+        }
+        val meta = ai.metaData
+        if (meta != null && (meta.containsKey("com.google.android.gms.games.APP_ID") ||
+                meta.containsKey("unity.build-id") ||
+                meta.containsKey("unity.splash-mode"))
+        ) {
+            return true
+        }
+        val launchAct = item.launchActivityName
+        if (launchAct.isNotEmpty() && GAME_ENGINE_ACTIVITY_PREFIXES.any { launchAct.startsWith(it) }) {
+            return true
+        }
+        if (GAME_PKG_PREFIXES.any { pkg.startsWith(it) }) return true
+        val tokens = extractTokens(pkg, item.label.lowercase(Locale.US))
+        return tokens.any { it in GAME_TOKENS }
+    }
+
+    private fun extractTokens(pkg: String, label: String): Set<String> =
+        HashSet<String>().apply {
+            addSplitTokens(this, pkg)
+            addSplitTokens(this, label)
+        }
+
+    private fun addSplitTokens(out: MutableSet<String>, text: String?) {
+        if (text.isNullOrEmpty()) return
+        var start = -1
+        for (i in 0..text.length) {
+            val isAlnum = i < text.length && Character.isLetterOrDigit(text[i])
+            if (isAlnum) {
+                if (start < 0) start = i
+            } else if (start >= 0) {
+                out.add(text.substring(start, i))
+                start = -1
+            }
+        }
     }
 }

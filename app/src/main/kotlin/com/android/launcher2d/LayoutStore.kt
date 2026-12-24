@@ -29,6 +29,8 @@ internal class LayoutStore(ctx: Context) {
     private val hiddenApps = mutableListOf<DesktopItem.AppItem>()
     private var nextSeq = 1
     private var noCatMigrated = false
+    private var gamesFolderMigrated = false
+    private var defaultHiddenMigrated = false
     var isUserCustomized = false
 
     init {
@@ -101,15 +103,23 @@ internal class LayoutStore(ctx: Context) {
     fun reconcile(ctx: Context?, installedApps: List<DesktopItem.AppItem>?): MutableList<DesktopItem> {
         val safeInstalled = installedApps ?: emptyList()
 
-        if (!hasSavedRawLayout()) {
-            hiddenKeys.clear()
-            hiddenApps.clear()
+        if (!hasSavedRawLayout() || ((!gamesFolderMigrated || !defaultHiddenMigrated) && !isUserCustomized)) {
+            if (!hasSavedRawLayout()) {
+                hiddenKeys.clear()
+                hiddenApps.clear()
+                detachedKeys.clear()
+            }
             noCatMigrated = true
+            gamesFolderMigrated = true
+            defaultHiddenMigrated = true
             val initial = buildInitialLayout(ctx, safeInstalled)
             trimTrailingEmpties(initial)
             saveFromLiveList(initial)
             return initial
         }
+        val migratingDefaultHidden = !defaultHiddenMigrated
+        gamesFolderMigrated = true
+        defaultHiddenMigrated = true
 
         val pool = HashMap<String, DesktopItem.AppItem>()
         for (app in safeInstalled) {
@@ -156,13 +166,18 @@ internal class LayoutStore(ctx: Context) {
 
         for (app in newcomers) {
             val k = keyOf(app)
-            if (!AppCategorizer.isPinnedOutside(app) && k !in detachedKeys) {
+            if (migratingDefaultHidden && AppCategorizer.isHiddenByDefault(ctx, app)) {
+                hideApp(app)
+                continue
+            }
+            if (k !in detachedKeys) {
                 val cat = AppCategorizer.categorize(app)
-                if (cat == AppCategorizer.CAT_GOOGLE) {
+                if (cat != null) {
                     val target = findMatchingCategoryFolder(result, cat)
                     if (target != null) {
                         if (app !in target.items) {
                             target.items.add(app)
+                            target.items.sortWith { a, b -> a.label.compareTo(b.label, ignoreCase = true) }
                         }
                         target.refreshIcon(ctx)
                         continue
@@ -211,7 +226,7 @@ internal class LayoutStore(ctx: Context) {
                     }
                     val shouldUnwrap = unwrapNonGoogleCategories &&
                         slot.categoryKey != null &&
-                        slot.categoryKey != AppCategorizer.CAT_GOOGLE
+                        slot.categoryKey !in AppCategorizer.ORDERED_CATEGORIES
                     if (shouldUnwrap) {
                         if (liveChildren.isEmpty()) {
                             out.add(DesktopItem.EmptySlotItem())
@@ -241,8 +256,7 @@ internal class LayoutStore(ctx: Context) {
         apps: List<DesktopItem.AppItem>
     ): MutableList<DesktopItem> {
         val result = mutableListOf<DesktopItem>()
-        val outside = mutableListOf<DesktopItem>()
-        val googleApps = mutableListOf<DesktopItem.AppItem>()
+        val buckets = HashMap<String, MutableList<DesktopItem.AppItem>>()
         val otherApps = mutableListOf<DesktopItem.AppItem>()
         val seen = HashSet<String>()
         folderMetaMap.clear()
@@ -250,22 +264,26 @@ internal class LayoutStore(ctx: Context) {
         for (app in apps) {
             val k = keyOf(app)
             if (k.isEmpty() || !seen.add(k)) continue
-            if (AppCategorizer.isPinnedOutside(app)) {
-                outside.add(app)
+            if (k in hiddenKeys || AppCategorizer.isHiddenByDefault(ctx, app)) {
+                hideApp(app)
                 continue
             }
-            if (AppCategorizer.categorize(app) == AppCategorizer.CAT_GOOGLE) {
-                googleApps.add(app)
+            val cat = AppCategorizer.categorize(app)
+            if (cat != null) {
+                buckets.getOrPut(cat) { mutableListOf() }.add(app)
             } else {
                 otherApps.add(app)
             }
         }
 
-        result.addAll(outside)
-        if (googleApps.size >= 2) {
-            result.add(createUserFolder(ctx, AppCategorizer.CAT_GOOGLE, googleApps, AppCategorizer.CAT_GOOGLE))
-        } else {
-            result.addAll(googleApps)
+        for (cat in AppCategorizer.ORDERED_CATEGORIES) {
+            val list = buckets[cat]
+            if (list.isNullOrEmpty()) continue
+            if (list.size >= 2) {
+                result.add(createUserFolder(ctx, cat, list, cat))
+            } else {
+                result.addAll(list)
+            }
         }
         result.addAll(otherApps)
 
@@ -323,6 +341,8 @@ internal class LayoutStore(ctx: Context) {
             root.put("nextSeq", nextSeq)
             root.put("customized", isUserCustomized)
             root.put("noCatMigrated", true)
+            root.put("gamesFolderMigrated", true)
+            root.put("defaultHiddenMigrated", true)
 
             val detachedArr = JSONArray()
             for (dk in detachedKeys) detachedArr.put(dk)
@@ -382,6 +402,8 @@ internal class LayoutStore(ctx: Context) {
             nextSeq = max(1, root.optInt("nextSeq", 1))
             isUserCustomized = !migratedFromV1 && root.optBoolean("customized", false)
             noCatMigrated = !migratedFromV1 && root.optBoolean("noCatMigrated", false)
+            gamesFolderMigrated = !migratedFromV1 && root.optBoolean("gamesFolderMigrated", false)
+            defaultHiddenMigrated = !migratedFromV1 && root.optBoolean("defaultHiddenMigrated", false)
             root.optJSONArray("detached")?.let { det ->
                 for (i in 0 until det.length()) {
                     val s = det.optString(i, "")

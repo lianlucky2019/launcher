@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.app.WallpaperManager
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -14,6 +15,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.view.View
+import android.view.ViewTreeObserver
 import android.view.Window
 import android.view.WindowInsets
 import android.view.WindowInsetsController
@@ -37,6 +39,8 @@ internal class DesktopManager(
     private var liveItems = mutableListOf<DesktopItem>()
     private var currentSpanCount = 3
     private var scrolledToBottomInitially = false
+    private var pendingScrollToBottom = false
+    private var scrollPreDrawListener: ViewTreeObserver.OnPreDrawListener? = null
     private var sysInsetLeft = 0
     private var sysInsetTop = 0
     private var sysInsetRight = 0
@@ -75,6 +79,10 @@ internal class DesktopManager(
     }
 
     fun onDestroy() {
+        scrollPreDrawListener?.let {
+            scrollView.viewTreeObserver.removeOnPreDrawListener(it)
+            scrollPreDrawListener = null
+        }
         if (activeRef.get() === this) {
             activeRef.clear()
         }
@@ -82,14 +90,19 @@ internal class DesktopManager(
 
     fun onConfigurationChanged() {
         val density = activity.resources.displayMetrics.density
-        val w = if (scrollView.width > 0) {
-            scrollView.width
-        } else {
-            activity.resources.displayMetrics.widthPixels - (16f * density).roundToInt()
-        }
+        val maxScroll = max(0, grid.height - scrollView.height)
+        val wasAtBottom = maxScroll <= 0 || scrollView.scrollY >= maxScroll - (12f * density).roundToInt()
+        val w = activity.resources.displayMetrics.widthPixels
         updateSpanCount(w, density)
         if (liveItems.isNotEmpty()) {
+            val shouldAnchorBottom = !store.isUserCustomized || wasAtBottom || hasEmptyTopRow()
+            if (shouldAnchorBottom) {
+                pendingScrollToBottom = true
+            }
             syncGridLayout(true)
+            if (shouldAnchorBottom) {
+                scheduleScrollToBottom()
+            }
         }
     }
 
@@ -98,9 +111,11 @@ internal class DesktopManager(
         liveItems = store.reconcile(activity, installedApps)
         syncGridLayout(false)
         grid.setItems(liveItems)
-        if (!scrolledToBottomInitially && !store.isUserCustomized) {
+        if (!scrolledToBottomInitially) {
             scrolledToBottomInitially = true
-            scrollView.post { scrollView.fullScroll(View.FOCUS_DOWN) }
+            if (!store.isUserCustomized || hasEmptyTopRow()) {
+                scheduleScrollToBottom()
+            }
         }
     }
 
@@ -114,11 +129,11 @@ internal class DesktopManager(
             captureSystemInsets(insets)
             val padChanged = updateGridPaddingForBars()
             val density = activity.resources.displayMetrics.density
-            val wPx = if (scrollView.width > 0) {
-                scrollView.width
-            } else {
-                activity.resources.displayMetrics.widthPixels - (16f * density).roundToInt()
-            }
+            val dm = activity.resources.displayMetrics
+            val svMatchesOrientation = scrollView.width > 0 &&
+                scrollView.height > 0 &&
+                (scrollView.height >= scrollView.width) == (dm.heightPixels >= dm.widthPixels)
+            val wPx = if (svMatchesOrientation) scrollView.width else dm.widthPixels
             updateSpanCount(wPx, density)
             if (padChanged && liveItems.isNotEmpty()) {
                 syncGridLayout(true)
@@ -343,14 +358,42 @@ internal class DesktopManager(
     }
 
     private fun computeVisibleRows(): Int {
-        val svH = if (scrollView.height > 0) {
-            scrollView.height
-        } else {
-            activity.resources.displayMetrics.heightPixels
-        }
+        val dm = activity.resources.displayMetrics
+        val svMatchesOrientation = scrollView.width > 0 &&
+            scrollView.height > 0 &&
+            (scrollView.height >= scrollView.width) == (dm.heightPixels >= dm.widthPixels)
+        val svH = if (svMatchesOrientation) scrollView.height else dm.heightPixels
         val availH = max(1, svH - grid.paddingTop - grid.paddingBottom)
         val rowH = grid.getMeasuredRowHeight()
         return max(3, availH / max(1, rowH))
+    }
+
+    private fun hasEmptyTopRow(): Boolean {
+        val firstOccupied = liveItems.indexOfFirst { it !is DesktopItem.EmptySlotItem }
+        return firstOccupied >= currentSpanCount
+    }
+
+    private fun scheduleScrollToBottom() {
+        pendingScrollToBottom = true
+        if (scrollPreDrawListener != null) return
+        val listener = object : ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                scrollView.viewTreeObserver.removeOnPreDrawListener(this)
+                if (scrollPreDrawListener === this) {
+                    scrollPreDrawListener = null
+                }
+                if (pendingScrollToBottom && scrollView.height > 0 && grid.height > 0) {
+                    pendingScrollToBottom = false
+                    val maxScroll = max(0, grid.height - scrollView.height)
+                    if (scrollView.scrollY != maxScroll) {
+                        scrollView.scrollTo(0, maxScroll)
+                    }
+                }
+                return true
+            }
+        }
+        scrollPreDrawListener = listener
+        scrollView.viewTreeObserver.addOnPreDrawListener(listener)
     }
 
     private fun arrangeDefaultBottomCenter(notifyView: Boolean) {
@@ -388,7 +431,11 @@ internal class DesktopManager(
         liveItems = arranged
         store.saveFromLiveList(liveItems)
         if (notifyView) {
-            grid.post { grid.setItems(liveItems) }
+            val keepBottom = pendingScrollToBottom || !store.isUserCustomized
+            grid.post {
+                grid.setItems(liveItems)
+                if (keepBottom) scheduleScrollToBottom()
+            }
         }
     }
 
@@ -411,7 +458,11 @@ internal class DesktopManager(
         }
 
         if (changed && notifyView) {
-            grid.post { grid.setItems(liveItems) }
+            val keepBottom = pendingScrollToBottom
+            grid.post {
+                grid.setItems(liveItems)
+                if (keepBottom) scheduleScrollToBottom()
+            }
         }
     }
 
@@ -479,10 +530,15 @@ internal class DesktopManager(
 
     private fun setupGrid() {
         val density = activity.resources.displayMetrics.density
-        scrollView.addOnLayoutChangeListener { _, l, _, r, _, _, _, _, _ ->
-            updateSpanCount(r - l, density)
-            if (liveItems.isNotEmpty()) {
-                syncGridLayout(true)
+        scrollView.addOnLayoutChangeListener { _, l, _, r, t, _, b, _, _ ->
+            val dm = activity.resources.displayMetrics
+            val w = r - l
+            val h = b - t
+            if (w > 0 && h > 0 && (h >= w) == (dm.heightPixels >= dm.widthPixels)) {
+                updateSpanCount(w, density)
+                if (liveItems.isNotEmpty()) {
+                    syncGridLayout(true)
+                }
             }
         }
         grid.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
@@ -491,15 +547,24 @@ internal class DesktopManager(
             }
         }
 
-        val initialW = activity.resources.displayMetrics.widthPixels - (16f * density).roundToInt()
+        val initialW = activity.resources.displayMetrics.widthPixels
         updateSpanCount(initialW, density)
+    }
+
+    private fun isPortraitOrientation(): Boolean {
+        val cfg = activity.resources.configuration
+        if (cfg.orientation == Configuration.ORIENTATION_PORTRAIT) return true
+        if (cfg.orientation == Configuration.ORIENTATION_LANDSCAPE) return false
+        val dm = activity.resources.displayMetrics
+        return dm.heightPixels >= dm.widthPixels
     }
 
     private fun updateSpanCount(widthPx: Int, density: Float) {
         if (widthPx <= 0 || density <= 0f) return
         val usablePx = max(1, widthPx - (sysInsetLeft + sysInsetRight))
         val widthDp = usablePx / density
-        val span = max(3, minOf(10, (widthDp / 108f).roundToInt()))
+        val maxSpan = if (isPortraitOrientation()) 5 else 10
+        val span = max(3, minOf(maxSpan, (widthDp / 108f).roundToInt()))
         currentSpanCount = span
         grid.setSpanCount(span)
     }
@@ -558,19 +623,70 @@ internal class DesktopManager(
             }
         }
 
-        /** Shows Wallpaper, Live Wallpaper, and Restore Apps menu when long-pressing empty home space. */
+        /** Shows Wallpaper, Icon Pack, Change icon, and Unhide Apps menu when long-pressing empty home space. */
         fun showWallpaperMenu(activity: Activity?) {
             if (activity == null || activity.isFinishing) return
-            val choices = arrayOf("Wallpaper", "Live Wallpaper", "Restore Apps")
+            val choices = arrayOf(
+                "Wallpaper",
+                "Icon Pack",
+                "Change icon",
+                "Unhide Apps"
+            )
             AlertDialog.Builder(activity, android.R.style.Theme_Material_Light_Dialog_Alert)
                 .setTitle("Settings")
                 .setItems(choices) { _, which ->
                     when (which) {
                         0 -> launchWallpaperPicker(activity)
-                        1 -> launchLiveWallpaperPicker(activity)
-                        else -> showRestoreAppsDialog(activity)
+                        1 -> showIconPackDialog(activity)
+                        2 -> showIconShapeDialog(activity)
+                        else -> showUnhideAppsDialog(activity)
                     }
                 }
+                .show()
+        }
+
+        private fun showIconPackDialog(activity: Activity) {
+            val packs = IconPackManager.getInstalledIconPacks(activity)
+            val labels = Array(packs.size + 1) { i ->
+                if (i == 0) "Default" else packs[i - 1].label
+            }
+            val pkgValues = Array(packs.size + 1) { i ->
+                if (i == 0) "" else packs[i - 1].packageName
+            }
+            val currentPkg = IconPackManager.getCurrentPack(activity)
+            val checkedIdx = pkgValues.indexOf(currentPkg).let { if (it >= 0) it else 0 }
+
+            AlertDialog.Builder(activity, android.R.style.Theme_Material_Light_Dialog_Alert)
+                .setTitle("Icon Pack")
+                .setSingleChoiceItems(labels, checkedIdx) { dialog, which ->
+                    val chosen = pkgValues[which]
+                    if (chosen != currentPkg) {
+                        IconPackManager.setCurrentPack(activity, chosen)
+                        (activity as? MainActivity)?.reloadIcons()
+                    }
+                    dialog.dismiss()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+
+        private fun showIconShapeDialog(activity: Activity) {
+            val shapes = IconPackManager.ICON_SHAPES
+            val labels = Array(shapes.size) { i -> shapes[i].label }
+            val currentShape = IconPackManager.getCurrentShape(activity)
+            val checkedIdx = shapes.indexOfFirst { it.key == currentShape }.let { if (it >= 0) it else 0 }
+
+            AlertDialog.Builder(activity, android.R.style.Theme_Material_Light_Dialog_Alert)
+                .setTitle("Change icon")
+                .setSingleChoiceItems(labels, checkedIdx) { dialog, which ->
+                    val chosen = shapes[which].key
+                    if (chosen != currentShape) {
+                        IconPackManager.setCurrentShape(activity, chosen)
+                        (activity as? MainActivity)?.reloadIcons()
+                    }
+                    dialog.dismiss()
+                }
+                .setNegativeButton("Cancel", null)
                 .show()
         }
 
@@ -602,13 +718,13 @@ internal class DesktopManager(
             }
         }
 
-        private fun showRestoreAppsDialog(activity: Activity) {
+        private fun showUnhideAppsDialog(activity: Activity) {
             val mgr = activeRef.get()
             val hidden = mgr?.store?.getHiddenAppsSnapshot() ?: emptyList()
             if (hidden.isEmpty()) {
                 AlertDialog.Builder(activity, android.R.style.Theme_Material_Light_Dialog_Alert)
-                    .setTitle("Restore Apps")
-                    .setMessage("No hidden apps to restore.")
+                    .setTitle("Unhide Apps")
+                    .setMessage("No hidden apps to unhide.")
                     .setPositiveButton("OK", null)
                     .show()
                 return
@@ -619,19 +735,19 @@ internal class DesktopManager(
             val checked = BooleanArray(hidden.size)
 
             AlertDialog.Builder(activity, android.R.style.Theme_Material_Light_Dialog_Alert)
-                .setTitle("Restore Apps")
+                .setTitle("Unhide Apps")
                 .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
                     checked[which] = isChecked
                 }
-                .setPositiveButton("Restore") { _, _ ->
+                .setPositiveButton("Unhide") { _, _ ->
                     val selected = keys.filterIndexed { i, _ -> checked[i] }
                     if (selected.isEmpty()) {
-                        Toast.makeText(activity, "Select apps to restore", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(activity, "Select apps to unhide", Toast.LENGTH_SHORT).show()
                         return@setPositiveButton
                     }
                     mgr?.restoreHiddenApps(selected)
                 }
-                .setNeutralButton("Restore All") { _, _ ->
+                .setNeutralButton("Unhide All") { _, _ ->
                     mgr?.restoreHiddenApps(keys.toList())
                 }
                 .setNegativeButton("Cancel", null)
@@ -645,28 +761,6 @@ internal class DesktopManager(
             } catch (_: Throwable) {
                 Toast.makeText(activity, "Wallpaper picker not available", Toast.LENGTH_SHORT).show()
             }
-        }
-
-        private fun launchLiveWallpaperPicker(activity: Activity) {
-            try {
-                val live = Intent(WallpaperManager.ACTION_LIVE_WALLPAPER_CHOOSER)
-                if (activity.packageManager.resolveActivity(live, 0) != null) {
-                    activity.startActivity(live)
-                    return
-                }
-                val fallback = Intent(Intent.ACTION_SET_WALLPAPER)
-                if (activity.packageManager.resolveActivity(fallback, 0) != null) {
-                    Toast.makeText(
-                        activity,
-                        "No dedicated live wallpaper picker; opening Wallpaper",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                    activity.startActivity(Intent.createChooser(fallback, "Live Wallpaper"))
-                    return
-                }
-            } catch (_: Throwable) {
-            }
-            Toast.makeText(activity, "Live wallpaper picker not available", Toast.LENGTH_SHORT).show()
         }
 
         fun persistAndRefreshDesktop() {
