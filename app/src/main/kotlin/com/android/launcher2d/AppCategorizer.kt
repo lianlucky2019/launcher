@@ -132,17 +132,6 @@ internal object AppCategorizer {
         "roomrampage", "melonplayground"
     )
 
-    private val DEFAULT_HIDDEN_DOWNLOAD_LABELS = setOf(
-        "downloads",
-        "download",
-        "download manager",
-        "unduhan"
-    )
-
-    private val DEFAULT_HIDDEN_DOWNLOAD_PKGS = setOf(
-        "com.android.providers.downloads.ui"
-    )
-
     @Volatile
     private var cachedDynamicFilePkgs: Set<String>? = null
 
@@ -152,26 +141,6 @@ internal object AppCategorizer {
     fun invalidateCache() {
         cachedDynamicFilePkgs = null
         cachedSettingsPkgs = null
-    }
-
-    /** Returns true for Settings and Downloads apps that start hidden (restorable via Restore Apps). */
-    fun isHiddenByDefault(ctx: Context?, item: DesktopItem.AppItem?): Boolean {
-        if (item == null) return false
-        val pkg = item.packageName.lowercase(Locale.US)
-        if (pkg.isEmpty()) return false
-        if (pkg == PKG_SETTINGS || (ctx != null && pkg in getSettingsPkgs(ctx))) {
-            return true
-        }
-        if (pkg in DEFAULT_HIDDEN_DOWNLOAD_PKGS || pkg.endsWith(".downloads.ui")) {
-            return true
-        }
-        if (item.isSystemApp) {
-            val cleanLbl = item.label.trim().lowercase(Locale.US)
-            if (cleanLbl in DEFAULT_HIDDEN_DOWNLOAD_LABELS) {
-                return true
-            }
-        }
-        return false
     }
 
     private fun getSettingsPkgs(ctx: Context): Set<String> {

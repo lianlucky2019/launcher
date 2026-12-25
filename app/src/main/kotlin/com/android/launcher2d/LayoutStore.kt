@@ -30,7 +30,7 @@ internal class LayoutStore(ctx: Context) {
     private var nextSeq = 1
     private var noCatMigrated = false
     private var gamesFolderMigrated = false
-    private var defaultHiddenMigrated = false
+    private var defaultHiddenCleared = false
     var isUserCustomized = false
 
     init {
@@ -103,23 +103,26 @@ internal class LayoutStore(ctx: Context) {
     fun reconcile(ctx: Context?, installedApps: List<DesktopItem.AppItem>?): MutableList<DesktopItem> {
         val safeInstalled = installedApps ?: emptyList()
 
-        if (!hasSavedRawLayout() || ((!gamesFolderMigrated || !defaultHiddenMigrated) && !isUserCustomized)) {
+        if (!hasSavedRawLayout() || ((!gamesFolderMigrated || !defaultHiddenCleared) && !isUserCustomized)) {
             if (!hasSavedRawLayout()) {
                 hiddenKeys.clear()
                 hiddenApps.clear()
                 detachedKeys.clear()
+            } else if (!defaultHiddenCleared) {
+                hiddenKeys.clear()
+                hiddenApps.clear()
             }
             noCatMigrated = true
             gamesFolderMigrated = true
-            defaultHiddenMigrated = true
+            defaultHiddenCleared = true
             val initial = buildInitialLayout(ctx, safeInstalled)
             trimTrailingEmpties(initial)
             saveFromLiveList(initial)
             return initial
         }
-        val migratingDefaultHidden = !defaultHiddenMigrated
+        val migratingUnhideDefaults = !defaultHiddenCleared
         gamesFolderMigrated = true
-        defaultHiddenMigrated = true
+        defaultHiddenCleared = true
 
         val pool = HashMap<String, DesktopItem.AppItem>()
         for (app in safeInstalled) {
@@ -127,6 +130,17 @@ internal class LayoutStore(ctx: Context) {
             if (k.isNotEmpty() && !pool.containsKey(k)) {
                 pool[k] = app
             }
+        }
+
+        val defaultUnhiddenKeys = if (migratingUnhideDefaults) {
+            hiddenKeys.filter { hk ->
+                hk == "app:com.android.settings" || hk == "app:com.android.providers.downloads.ui" || hk.endsWith(".downloads.ui")
+            }
+        } else {
+            emptyList()
+        }
+        if (defaultUnhiddenKeys.isNotEmpty()) {
+            hiddenKeys.removeAll(defaultUnhiddenKeys.toSet())
         }
 
         hiddenKeys.retainAll(pool.keys)
@@ -166,10 +180,6 @@ internal class LayoutStore(ctx: Context) {
 
         for (app in newcomers) {
             val k = keyOf(app)
-            if (migratingDefaultHidden && AppCategorizer.isHiddenByDefault(ctx, app)) {
-                hideApp(app)
-                continue
-            }
             if (k !in detachedKeys) {
                 val cat = AppCategorizer.categorize(app)
                 if (cat != null) {
@@ -264,7 +274,7 @@ internal class LayoutStore(ctx: Context) {
         for (app in apps) {
             val k = keyOf(app)
             if (k.isEmpty() || !seen.add(k)) continue
-            if (k in hiddenKeys || AppCategorizer.isHiddenByDefault(ctx, app)) {
+            if (k in hiddenKeys) {
                 hideApp(app)
                 continue
             }
@@ -329,6 +339,12 @@ internal class LayoutStore(ctx: Context) {
                 return
             }
         }
+        for (i in firstNonEmpty - 1 downTo 0) {
+            if (result[i] is DesktopItem.EmptySlotItem) {
+                result[i] = newcomer
+                return
+            }
+        }
         result.add(newcomer)
     }
 
@@ -342,7 +358,7 @@ internal class LayoutStore(ctx: Context) {
             root.put("customized", isUserCustomized)
             root.put("noCatMigrated", true)
             root.put("gamesFolderMigrated", true)
-            root.put("defaultHiddenMigrated", true)
+            root.put("defaultHiddenCleared", true)
 
             val detachedArr = JSONArray()
             for (dk in detachedKeys) detachedArr.put(dk)
@@ -403,7 +419,7 @@ internal class LayoutStore(ctx: Context) {
             isUserCustomized = !migratedFromV1 && root.optBoolean("customized", false)
             noCatMigrated = !migratedFromV1 && root.optBoolean("noCatMigrated", false)
             gamesFolderMigrated = !migratedFromV1 && root.optBoolean("gamesFolderMigrated", false)
-            defaultHiddenMigrated = !migratedFromV1 && root.optBoolean("defaultHiddenMigrated", false)
+            defaultHiddenCleared = !migratedFromV1 && root.optBoolean("defaultHiddenCleared", false)
             root.optJSONArray("detached")?.let { det ->
                 for (i in 0 until det.length()) {
                     val s = det.optString(i, "")

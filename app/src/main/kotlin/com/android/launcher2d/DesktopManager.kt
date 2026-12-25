@@ -227,8 +227,9 @@ internal class DesktopManager(
         }
     }
 
-    private fun placeExtractedAppNear(item: DesktopItem, anchorIdx: Int) {
+    private fun placeExtractedAppNear(item: DesktopItem, anchorIdx: Int): Boolean {
         val n = liveItems.size
+        val span = max(1, currentSpanCount)
         val firstOccupied = liveItems.indexOfFirst { it !is DesktopItem.EmptySlotItem }
         val lastOccupied = liveItems.indexOfLast { it !is DesktopItem.EmptySlotItem }
 
@@ -236,17 +237,32 @@ internal class DesktopManager(
         for (i in searchStart until n) {
             if (liveItems[i] is DesktopItem.EmptySlotItem) {
                 liveItems[i] = item
-                return
+                return false
             }
         }
 
         if (anchorIdx >= 0 && firstOccupied >= 0) {
-            val span = max(1, currentSpanCount)
             val rowStart = max(firstOccupied, (anchorIdx / span) * span)
             for (i in anchorIdx - 1 downTo rowStart) {
                 if (liveItems[i] is DesktopItem.EmptySlotItem) {
                     liveItems[i] = item
-                    return
+                    return false
+                }
+            }
+        }
+
+        val topRowIdx = when {
+            anchorIdx >= 0 -> anchorIdx / span
+            firstOccupied >= 0 -> firstOccupied / span
+            else -> 0
+        }
+        for (r in topRowIdx - 1 downTo 0) {
+            val rStart = r * span
+            val rEnd = minOf(n, rStart + span)
+            for (i in rStart until rEnd) {
+                if (liveItems[i] is DesktopItem.EmptySlotItem) {
+                    liveItems[i] = item
+                    return false
                 }
             }
         }
@@ -254,9 +270,10 @@ internal class DesktopManager(
         val appendIdx = if (lastOccupied >= 0) lastOccupied + 1 else 0
         if (appendIdx < n && liveItems[appendIdx] is DesktopItem.EmptySlotItem) {
             liveItems[appendIdx] = item
-        } else {
-            liveItems.add(appendIdx.coerceIn(0, n), item)
+            return false
         }
+        liveItems.add(appendIdx.coerceIn(0, n), item)
+        return true
     }
 
     fun hideAppFromDesktop(app: DesktopItem.AppItem?) {
@@ -297,6 +314,26 @@ internal class DesktopManager(
             if (liveItems[i] is DesktopItem.EmptySlotItem) {
                 liveItems[i] = item
                 return
+            }
+        }
+        val span = max(1, currentSpanCount)
+        if (firstNonEmpty > 0) {
+            val topRow = firstNonEmpty / span
+            for (r in topRow - 1 downTo 0) {
+                val rStart = r * span
+                val rEnd = minOf(firstNonEmpty, rStart + span)
+                for (i in rStart until rEnd) {
+                    if (liveItems[i] is DesktopItem.EmptySlotItem) {
+                        liveItems[i] = item
+                        return
+                    }
+                }
+            }
+            for (i in firstNonEmpty - 1 downTo 0) {
+                if (liveItems[i] is DesktopItem.EmptySlotItem) {
+                    liveItems[i] = item
+                    return
+                }
             }
         }
         liveItems.add(item)
@@ -623,15 +660,15 @@ internal class DesktopManager(
             }
         }
 
-        /** Shows Wallpaper, Icon Pack, Change icon, and Unhide Apps menu when long-pressing empty home space. */
+        /** Shows Wallpaper, Icon Pack, Change icon, and (when apps are hidden) Unhide Apps menu. */
         fun showWallpaperMenu(activity: Activity?) {
             if (activity == null || activity.isFinishing) return
-            val choices = arrayOf(
-                "Wallpaper",
-                "Icon Pack",
-                "Change icon",
-                "Unhide Apps"
-            )
+            val hasHidden = activeRef.get()?.store?.getHiddenAppsSnapshot()?.isNotEmpty() == true
+            val choices = if (hasHidden) {
+                arrayOf("Wallpaper", "Icon Pack", "Change icon", "Unhide Apps")
+            } else {
+                arrayOf("Wallpaper", "Icon Pack", "Change icon")
+            }
             AlertDialog.Builder(activity, android.R.style.Theme_Material_Light_Dialog_Alert)
                 .setTitle("Settings")
                 .setItems(choices) { _, which ->
@@ -789,35 +826,40 @@ internal class DesktopManager(
 
             val savedScrollY = mgr.scrollView.scrollY
             val folderIdx = mgr.liveItems.indexOf(folder)
+            var appendedBeyondEnd = false
             if (folder.items.isEmpty()) {
                 mgr.store.removeFolderMeta(folder)
                 if (folderIdx >= 0) {
                     mgr.liveItems[folderIdx] = app
                 } else {
-                    mgr.placeExtractedAppNear(app, -1)
+                    appendedBeyondEnd = mgr.placeExtractedAppNear(app, -1)
                 }
             } else if (folder.items.size == 1) {
                 val last = folder.items[0]
                 mgr.store.removeFolderMeta(folder)
                 if (folderIdx >= 0) {
                     mgr.liveItems[folderIdx] = last
-                    mgr.placeExtractedAppNear(app, folderIdx)
+                    appendedBeyondEnd = mgr.placeExtractedAppNear(app, folderIdx)
                 } else {
-                    mgr.placeExtractedAppNear(last, -1)
-                    mgr.placeExtractedAppNear(app, -1)
+                    appendedBeyondEnd = mgr.placeExtractedAppNear(last, -1) || appendedBeyondEnd
+                    appendedBeyondEnd = mgr.placeExtractedAppNear(app, -1) || appendedBeyondEnd
                 }
             } else {
                 folder.refreshIcon(mgr.activity)
-                mgr.placeExtractedAppNear(app, folderIdx)
+                appendedBeyondEnd = mgr.placeExtractedAppNear(app, folderIdx)
             }
 
             mgr.store.isUserCustomized = true
             mgr.syncGridLayout(false)
             mgr.store.saveFromLiveList(mgr.liveItems)
             mgr.grid.setItems(mgr.liveItems, animateChanges = true)
-            mgr.scrollView.post {
-                if (mgr.scrollView.scrollY != savedScrollY) {
-                    mgr.scrollView.scrollTo(0, savedScrollY)
+            if (appendedBeyondEnd) {
+                mgr.scheduleScrollToBottom()
+            } else {
+                mgr.scrollView.post {
+                    if (mgr.scrollView.scrollY != savedScrollY) {
+                        mgr.scrollView.scrollTo(0, savedScrollY)
+                    }
                 }
             }
         }
