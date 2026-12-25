@@ -32,6 +32,7 @@ internal class LayoutStore(ctx: Context) {
     private var gamesFolderMigrated = false
     private var defaultHiddenCleared = false
     var isUserCustomized = false
+    var savedSpan = 0
 
     init {
         loadMetaFlags()
@@ -356,6 +357,7 @@ internal class LayoutStore(ctx: Context) {
             val root = JSONObject()
             root.put("nextSeq", nextSeq)
             root.put("customized", isUserCustomized)
+            if (savedSpan > 0) root.put("savedSpan", savedSpan)
             root.put("noCatMigrated", true)
             root.put("gamesFolderMigrated", true)
             root.put("defaultHiddenCleared", true)
@@ -417,6 +419,7 @@ internal class LayoutStore(ctx: Context) {
             val root = JSONObject(raw)
             nextSeq = max(1, root.optInt("nextSeq", 1))
             isUserCustomized = !migratedFromV1 && root.optBoolean("customized", false)
+            savedSpan = if (migratedFromV1) 0 else root.optInt("savedSpan", 0)
             noCatMigrated = !migratedFromV1 && root.optBoolean("noCatMigrated", false)
             gamesFolderMigrated = !migratedFromV1 && root.optBoolean("gamesFolderMigrated", false)
             defaultHiddenCleared = !migratedFromV1 && root.optBoolean("defaultHiddenCleared", false)

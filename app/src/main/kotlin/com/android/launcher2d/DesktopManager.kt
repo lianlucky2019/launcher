@@ -37,6 +37,9 @@ internal class DesktopManager(
     private val store = LayoutStore(activity)
     private val touchController: DesktopTouchController
     private var liveItems = mutableListOf<DesktopItem>()
+    private var savedPortraitItems: MutableList<DesktopItem>? = null
+    private var landscapeLayoutActive = false
+    private var landscapeLayoutEdited = false
     private var currentSpanCount = 3
     private var scrolledToBottomInitially = false
     private var pendingScrollToBottom = false
@@ -92,15 +95,47 @@ internal class DesktopManager(
         val density = activity.resources.displayMetrics.density
         val maxScroll = max(0, grid.height - scrollView.height)
         val wasAtBottom = maxScroll <= 0 || scrollView.scrollY >= maxScroll - (12f * density).roundToInt()
-        val w = activity.resources.displayMetrics.widthPixels
+        val nowPortrait = isPortraitOrientation()
+        val w = getRealDisplaySize().first
+        val prevSpan = currentSpanCount
         updateSpanCount(w, density)
         if (liveItems.isNotEmpty()) {
-            val shouldAnchorBottom = !store.isUserCustomized || wasAtBottom || hasEmptyTopRow()
+            var restoredPortrait = false
+            var reflowedPortrait = false
+            if (!nowPortrait && !landscapeLayoutActive) {
+                savedPortraitItems = liveItems.toMutableList()
+                landscapeLayoutActive = true
+                landscapeLayoutEdited = false
+            } else if (nowPortrait && landscapeLayoutActive) {
+                landscapeLayoutActive = false
+                if (!landscapeLayoutEdited && savedPortraitItems != null) {
+                    liveItems = savedPortraitItems!!
+                    restoredPortrait = true
+                } else if (landscapeLayoutEdited || (prevSpan != currentSpanCount && store.savedSpan > 0 && store.savedSpan != currentSpanCount)) {
+                    reflowedPortrait = true
+                }
+                savedPortraitItems = null
+                landscapeLayoutEdited = false
+            }
+            val shouldAnchorBottom = !store.isUserCustomized ||
+                (landscapeLayoutActive && !landscapeLayoutEdited) ||
+                reflowedPortrait ||
+                wasAtBottom ||
+                hasEmptyTopRow()
             if (shouldAnchorBottom) {
                 pendingScrollToBottom = true
             }
-            syncGridLayout(true)
-            if (shouldAnchorBottom) {
+            if (reflowedPortrait) {
+                arrangeDefaultBottomCenter(true, persist = true)
+            } else {
+                syncGridLayout(true)
+            }
+            if (restoredPortrait) {
+                grid.post {
+                    grid.setItems(liveItems)
+                    if (shouldAnchorBottom) scheduleScrollToBottom()
+                }
+            } else if (shouldAnchorBottom) {
                 scheduleScrollToBottom()
             }
         }
@@ -109,13 +144,35 @@ internal class DesktopManager(
     fun onAppsLoaded(installedApps: List<DesktopItem.AppItem>) {
         applyHybridWallpaper()
         liveItems = store.reconcile(activity, installedApps)
-        syncGridLayout(false)
+        if (!isPortraitOrientation()) {
+            savedPortraitItems = liveItems.toMutableList()
+            landscapeLayoutActive = true
+            landscapeLayoutEdited = false
+            syncGridLayout(false)
+        } else {
+            landscapeLayoutActive = false
+            savedPortraitItems = null
+            landscapeLayoutEdited = false
+            if (store.savedSpan > 0 && store.savedSpan != currentSpanCount) {
+                arrangeDefaultBottomCenter(false, persist = true)
+            } else {
+                syncGridLayout(false)
+            }
+        }
         grid.setItems(liveItems)
         if (!scrolledToBottomInitially) {
             scrolledToBottomInitially = true
-            if (!store.isUserCustomized || hasEmptyTopRow()) {
+            if (!store.isUserCustomized || landscapeLayoutActive || hasEmptyTopRow()) {
                 scheduleScrollToBottom()
             }
+        }
+    }
+
+    private fun markLayoutEdited() {
+        store.savedSpan = currentSpanCount
+        if (landscapeLayoutActive) {
+            landscapeLayoutEdited = true
+            savedPortraitItems = null
         }
     }
 
@@ -282,6 +339,7 @@ internal class DesktopManager(
         if (idx >= 0) {
             liveItems[idx] = DesktopItem.EmptySlotItem()
         }
+        markLayoutEdited()
         store.isUserCustomized = true
         store.hideApp(app)
         syncGridLayout(false)
@@ -292,6 +350,7 @@ internal class DesktopManager(
     private fun restoreHiddenApps(keys: List<String>) {
         val restored = store.unhideApps(keys)
         if (restored.isEmpty()) return
+        markLayoutEdited()
         for (app in restored) {
             store.markDetached(app)
             if (app !in liveItems) {
@@ -349,6 +408,7 @@ internal class DesktopManager(
     ) {
         if (fromPos !in 0 until liveItems.size || toPos !in 0 until liveItems.size) return
         if (fromPos == toPos) return
+        markLayoutEdited()
         store.isUserCustomized = true
         Collections.swap(liveItems, fromPos, toPos)
         syncGridLayout(false)
@@ -361,6 +421,7 @@ internal class DesktopManager(
         val targetIdx = liveItems.indexOf(target)
         if (dragIdx < 0 || targetIdx < 0 || dragIdx == targetIdx) return null
 
+        markLayoutEdited()
         store.isUserCustomized = true
         store.unmarkDetached(dragged)
         val resultFolder: DesktopItem.FolderItem
@@ -387,19 +448,41 @@ internal class DesktopManager(
     }
 
     private fun syncGridLayout(notifyView: Boolean) {
-        if (!store.isUserCustomized) {
-            arrangeDefaultBottomCenter(notifyView)
+        if (landscapeLayoutActive && !landscapeLayoutEdited) {
+            arrangeDefaultBottomCenter(notifyView, persist = false)
+        } else if (!store.isUserCustomized) {
+            arrangeDefaultBottomCenter(notifyView, persist = true)
         } else {
             padGridToCapacity(notifyView)
         }
     }
 
-    private fun computeVisibleRows(): Int {
+    private fun getRealDisplaySize(): Pair<Int, Int> {
+        val wm = activity.windowManager
+        if (Build.VERSION.SDK_INT >= 30 && wm != null) {
+            val bounds = wm.currentWindowMetrics.bounds
+            return bounds.width() to bounds.height()
+        }
         val dm = activity.resources.displayMetrics
+        if (wm != null) {
+            return try {
+                val pt = android.graphics.Point()
+                @Suppress("DEPRECATION")
+                wm.defaultDisplay.getRealSize(pt)
+                pt.x to pt.y
+            } catch (_: Throwable) {
+                dm.widthPixels to dm.heightPixels
+            }
+        }
+        return dm.widthPixels to dm.heightPixels
+    }
+
+    private fun computeVisibleRows(): Int {
+        val (realW, realH) = getRealDisplaySize()
         val svMatchesOrientation = scrollView.width > 0 &&
             scrollView.height > 0 &&
-            (scrollView.height >= scrollView.width) == (dm.heightPixels >= dm.widthPixels)
-        val svH = if (svMatchesOrientation) scrollView.height else dm.heightPixels
+            (scrollView.height >= scrollView.width) == (realH >= realW)
+        val svH = if (svMatchesOrientation) scrollView.height else realH
         val availH = max(1, svH - grid.paddingTop - grid.paddingBottom)
         val rowH = grid.getMeasuredRowHeight()
         return max(3, availH / max(1, rowH))
@@ -433,7 +516,7 @@ internal class DesktopManager(
         scrollView.viewTreeObserver.addOnPreDrawListener(listener)
     }
 
-    private fun arrangeDefaultBottomCenter(notifyView: Boolean) {
+    private fun arrangeDefaultBottomCenter(notifyView: Boolean, persist: Boolean = true) {
         val span = max(3, currentSpanCount)
         val visibleRows = computeVisibleRows()
 
@@ -466,9 +549,12 @@ internal class DesktopManager(
 
         if (sameSlotArrangement(liveItems, arranged)) return
         liveItems = arranged
-        store.saveFromLiveList(liveItems)
+        if (persist) {
+            store.savedSpan = span
+            store.saveFromLiveList(liveItems)
+        }
         if (notifyView) {
-            val keepBottom = pendingScrollToBottom || !store.isUserCustomized
+            val keepBottom = pendingScrollToBottom || !store.isUserCustomized || (landscapeLayoutActive && !landscapeLayoutEdited)
             grid.post {
                 grid.setItems(liveItems)
                 if (keepBottom) scheduleScrollToBottom()
@@ -810,6 +896,7 @@ internal class DesktopManager(
 
         fun persistAndRefreshDesktop() {
             val mgr = activeRef.get() ?: return
+            mgr.markLayoutEdited()
             mgr.store.isUserCustomized = true
             mgr.store.saveFromLiveList(mgr.liveItems)
             mgr.grid.setItems(mgr.liveItems)
@@ -849,6 +936,7 @@ internal class DesktopManager(
                 appendedBeyondEnd = mgr.placeExtractedAppNear(app, folderIdx)
             }
 
+            mgr.markLayoutEdited()
             mgr.store.isUserCustomized = true
             mgr.syncGridLayout(false)
             mgr.store.saveFromLiveList(mgr.liveItems)
