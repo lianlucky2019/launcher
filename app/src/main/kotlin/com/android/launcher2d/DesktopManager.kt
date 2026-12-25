@@ -647,11 +647,19 @@ internal class DesktopManager(
 
         private fun showIconPackDialog(activity: Activity) {
             val packs = IconPackManager.getInstalledIconPacks(activity)
-            val labels = Array(packs.size + 1) { i ->
-                if (i == 0) "Default" else packs[i - 1].label
+            val labels = Array(packs.size + 2) { i ->
+                when (i) {
+                    0 -> "Google Icons (Built-in)"
+                    1 -> "System Default"
+                    else -> packs[i - 2].label
+                }
             }
-            val pkgValues = Array(packs.size + 1) { i ->
-                if (i == 0) "" else packs[i - 1].packageName
+            val pkgValues = Array(packs.size + 2) { i ->
+                when (i) {
+                    0 -> IconPackManager.BUILTIN_PACK
+                    1 -> IconPackManager.SYSTEM_PACK
+                    else -> packs[i - 2].packageName
+                }
             }
             val currentPkg = IconPackManager.getCurrentPack(activity)
             val checkedIdx = pkgValues.indexOf(currentPkg).let { if (it >= 0) it else 0 }

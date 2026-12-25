@@ -87,8 +87,8 @@ android {
         applicationId = "com.android.launcher2d"
         minSdk = 24
         targetSdk = 34
-        versionCode = 5
-        versionName = "1.0.4"
+        versionCode = 6
+        versionName = "2.0.0"
     }
 
     signingConfigs {
@@ -118,7 +118,7 @@ android {
 
     sourceSets {
         getByName("main") {
-            res.srcDirs("src/main/res", generatedIconsDir)
+            res.srcDirs("src/main/res", "src/main/res-googleicons", generatedIconsDir)
         }
     }
 

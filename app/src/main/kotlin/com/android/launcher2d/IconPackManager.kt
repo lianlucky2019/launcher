@@ -17,6 +17,10 @@ internal object IconPackManager {
 
     data class IconShapeOption(val key: String, val label: String)
 
+    const val BUILTIN_PACK = "builtin:googleicons"
+    const val SYSTEM_PACK = "system"
+    const val DEFAULT_SHAPE = "circle"
+
     private const val PREF_NAME = "android_desktop_prefs"
     private const val KEY_ICON_PACK = "icon_pack_pkg"
     private const val KEY_ICON_SHAPE = "icon_shape"
@@ -60,8 +64,9 @@ internal object IconPackManager {
 
     fun getCurrentPack(ctx: Context): String =
         ctx.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_ICON_PACK, "")
+            .getString(KEY_ICON_PACK, BUILTIN_PACK)
             .orEmpty()
+            .ifEmpty { BUILTIN_PACK }
 
     fun setCurrentPack(ctx: Context, packageName: String) {
         ctx.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -73,8 +78,8 @@ internal object IconPackManager {
 
     fun getCurrentShape(ctx: Context): String =
         ctx.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_ICON_SHAPE, "")
-            .orEmpty()
+            .getString(KEY_ICON_SHAPE, DEFAULT_SHAPE)
+            ?: DEFAULT_SHAPE
 
     fun setCurrentShape(ctx: Context, shapeKey: String) {
         ctx.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -125,31 +130,42 @@ internal object IconPackManager {
         return false
     }
 
-    /** Loads the app icon from the active icon pack if available, otherwise returns null. */
+    /** Loads the app icon from the built-in or active external icon pack, or returns null for system default. */
     fun loadIconFromPack(
         ctx: Context,
         pm: PackageManager,
         packageName: String,
         activityName: String
     ): Drawable? {
-        val packPkg = getCurrentPack(ctx)
-        if (packPkg.isEmpty()) return null
-        if (!isPackProvider(ctx, packPkg)) {
-            setCurrentPack(ctx, "")
-            return null
+        var packPkg = getCurrentPack(ctx)
+        if (packPkg == SYSTEM_PACK) return null
+        val isBuiltin = packPkg == BUILTIN_PACK
+        if (!isBuiltin && !isPackProvider(ctx, packPkg)) {
+            packPkg = BUILTIN_PACK
+            setCurrentPack(ctx, BUILTIN_PACK)
         }
 
-        ensurePackLoaded(pm, packPkg)
+        val targetPkg = if (packPkg == BUILTIN_PACK) ctx.packageName else packPkg
+        ensurePackLoaded(ctx, pm, targetPkg, packPkg == BUILTIN_PACK)
         if (packageName.isEmpty() || activityName.isEmpty()) return null
         val component = ComponentName(packageName, activityName)
 
         packCalendars[component]?.let { prefix ->
             try {
-                val res = pm.getResourcesForApplication(packPkg)
+                val res = if (targetPkg == ctx.packageName) {
+                    ctx.resources
+                } else {
+                    pm.getResourcesForApplication(targetPkg)
+                }
                 val day = Calendar.getInstance().get(Calendar.DAY_OF_MONTH)
-                val drawableId = res.getIdentifier("$prefix$day", "drawable", packPkg)
+                val drawableId = res.getIdentifier("$prefix$day", "drawable", targetPkg)
                 if (drawableId != 0) {
-                    return pm.getDrawable(packPkg, drawableId, null)?.mutate()
+                    val d = if (targetPkg == ctx.packageName) {
+                        res.getDrawable(drawableId, ctx.theme)
+                    } else {
+                        pm.getDrawable(targetPkg, drawableId, null)
+                    }
+                    return d?.mutate()
                 }
             } catch (_: Throwable) {
             }
@@ -157,35 +173,44 @@ internal object IconPackManager {
 
         val drawableId = packComponents[component] ?: return null
         return try {
-            pm.getDrawable(packPkg, drawableId, null)?.mutate()
+            val d = if (targetPkg == ctx.packageName) {
+                ctx.resources.getDrawable(drawableId, ctx.theme)
+            } else {
+                pm.getDrawable(targetPkg, drawableId, null)
+            }
+            d?.mutate()
         } catch (_: Throwable) {
             null
         }
     }
 
     @Synchronized
-    private fun ensurePackLoaded(pm: PackageManager, packPkg: String) {
-        if (loadedPackPkg == packPkg) return
+    private fun ensurePackLoaded(ctx: Context, pm: PackageManager, targetPkg: String, isBuiltin: Boolean) {
+        if (loadedPackPkg == targetPkg) return
         val components = HashMap<ComponentName, Int>()
         val calendars = HashMap<ComponentName, String>()
 
         try {
-            val res = pm.getResourcesForApplication(packPkg)
-            val resId = res.getIdentifier("appfilter", "xml", packPkg)
+            val res = if (isBuiltin) ctx.resources else pm.getResourcesForApplication(targetPkg)
+            val resId = res.getIdentifier("appfilter", "xml", targetPkg)
             if (resId != 0) {
-                val parser: XmlResourceParser? = pm.getXml(packPkg, resId, null)
+                val parser: XmlResourceParser? = if (isBuiltin) {
+                    res.getXml(resId)
+                } else {
+                    pm.getXml(targetPkg, resId, null)
+                }
                 if (parser != null) {
                     try {
-                        parseAppFilter(parser, res, packPkg, components, calendars)
+                        parseAppFilter(parser, res, targetPkg, components, calendars)
                     } finally {
                         parser.close()
                     }
                 }
-            } else {
+            } else if (!isBuiltin) {
                 res.assets.open("appfilter.xml").use { stream ->
                     val parser = Xml.newPullParser()
                     parser.setInput(stream, "UTF-8")
-                    parseAppFilter(parser, res, packPkg, components, calendars)
+                    parseAppFilter(parser, res, targetPkg, components, calendars)
                 }
             }
         } catch (_: Throwable) {
@@ -193,7 +218,7 @@ internal object IconPackManager {
 
         packComponents = components
         packCalendars = calendars
-        loadedPackPkg = packPkg
+        loadedPackPkg = targetPkg
     }
 
     private fun parseAppFilter(
