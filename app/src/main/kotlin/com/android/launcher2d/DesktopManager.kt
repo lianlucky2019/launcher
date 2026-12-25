@@ -563,7 +563,7 @@ internal class DesktopManager(
         if (widthPx <= 0 || density <= 0f) return
         val usablePx = max(1, widthPx - (sysInsetLeft + sysInsetRight))
         val widthDp = usablePx / density
-        val maxSpan = if (isPortraitOrientation()) 5 else 10
+        val maxSpan = if (isPortraitOrientation()) 4 else 10
         val span = max(3, minOf(maxSpan, (widthDp / 108f).roundToInt()))
         currentSpanCount = span
         grid.setSpanCount(span)
